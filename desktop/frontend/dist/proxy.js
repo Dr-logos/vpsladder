@@ -1,0 +1,407 @@
+/* 本地代理控制：启动/停止、实时速率、曲线、节点切换、系统代理 */
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const api = () => (window.go && window.go.main && window.go.main.App) || null;
+
+  const el = {
+    toggle: $('proxyToggle'),
+    down: $('rateDown'),
+    up: $('rateUp'),
+    spark: $('spark'),
+    nodeLabel: $('proxyNodeLabel'),
+    conn: $('proxyConn'),
+    total: $('proxyTotal'),
+    uptime: $('proxyUptime'),
+    nodeSel: $('proxyNode'),
+    switchBtn: $('proxySwitch'),
+    routeMode: $('routeMode'),
+    sysProxy: $('sysProxy'),
+    tunMode: $('tunMode'),
+    delayBtn: $('proxyDelay'),
+    delayLabel: $('proxyDelayLabel'),
+    msg: $('proxyMsg'),
+    connCountLabel: $('connCountLabel'),
+    connList: $('connList'),
+    resetTraffic: $('resetTraffic'),
+  };
+  if (!el.toggle) return;
+
+  let profileName = '';
+  let running = false;
+  let busy = false;
+  let samples = [];
+  let delayText = '';
+  let delayOk = true;
+
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(2) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+
+  function drawSpark() {
+    const c = el.spark;
+    if (!c || !c.getContext) return;
+
+    // 按实际显示尺寸（含缩放）同步画布像素，避免拉伸糊掉
+    const dpr = window.devicePixelRatio || 1;
+    const rect = c.getBoundingClientRect();
+    const cw = Math.max(1, Math.round((rect.width || c.clientWidth) * dpr));
+    const ch = Math.max(1, Math.round((rect.height || c.clientHeight) * dpr));
+    if (c.width !== cw || c.height !== ch) {
+      c.width = cw;
+      c.height = ch;
+    }
+
+    const ctx = c.getContext('2d');
+    const w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    if (samples.length < 2) {
+      ctx.strokeStyle = '#1e2736';
+      ctx.beginPath(); ctx.moveTo(0, h - 1); ctx.lineTo(w, h - 1); ctx.stroke();
+      return;
+    }
+    let max = 0;
+    for (const v of samples) if (v > max) max = v;
+    if (max <= 0) max = 1;
+    const step = w / Math.max(samples.length - 1, 1);
+    const y = (v) => h - 4 - (v / max) * (h - 10);
+
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, 'rgba(79,140,255,0.35)');
+    grad.addColorStop(1, 'rgba(79,140,255,0.02)');
+
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    samples.forEach((v, i) => ctx.lineTo(i * step, y(v)));
+    ctx.lineTo((samples.length - 1) * step, h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    samples.forEach((v, i) => {
+      const px = i * step, py = y(v);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.strokeStyle = '#4f8cff';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+
+  function render(st) {
+    if (!st) return;
+    if (!st.running) delayText = '';
+    running = !!st.running;
+    el.toggle.textContent = running ? '停止' : '启动';
+    el.toggle.classList.toggle('primary', !running);
+    el.down.textContent = fmtBytes(st.down) + '/s';
+    el.up.textContent = fmtBytes(st.up) + '/s';
+    el.conn.textContent = '连接 ' + (st.connections || 0);
+    el.total.textContent = '累计 ↓' + fmtBytes(st.totalDown) + ' ↑' + fmtBytes(st.totalUp);
+    el.uptime.textContent = st.uptime ? '运行 ' + st.uptime : '';
+    el.nodeLabel.textContent = '节点 ' + (st.node || '—');
+    if (el.nodeSel) {
+      const avail = Array.isArray(st.nodes) && st.nodes.length ? st.nodes : null;
+      Array.from(el.nodeSel.options).forEach((opt) => {
+        opt.disabled = !!(running && avail && avail.indexOf(opt.value) === -1);
+      });
+      if (running && st.node && (!avail || avail.indexOf(st.node) !== -1)) {
+        el.nodeSel.value = st.node;
+      }
+      if (el.switchBtn && !busy) {
+        el.switchBtn.disabled = !!(running && avail && avail.length <= 1);
+      }
+    }
+    el.sysProxy.checked = !!st.sysProxy;
+    el.sysProxy.disabled = !running || !!st.tunMode;
+    if (el.routeMode && st.routeMode) {
+      el.routeMode.value = st.routeMode;
+    }
+    if (el.tunMode) {
+      el.tunMode.checked = !!st.tunMode;
+      el.tunMode.disabled = busy;
+    }
+    samples = st.samples || [];
+    drawSpark();
+
+    if (el.connCountLabel) el.connCountLabel.textContent = String(st.connections || 0);
+    if (el.connList) {
+      const list = st.connList || [];
+      el.connList.textContent = '';
+      if (!list.length) {
+        const empty = document.createElement('p');
+        empty.className = 'empty';
+        empty.textContent = '暂无活动连接';
+        el.connList.appendChild(empty);
+      } else {
+        const frag = document.createDocumentFragment();
+        list.forEach((c) => {
+          const row = document.createElement('div');
+          row.className = 'conn-row';
+          const host = document.createElement('span');
+          host.className = 'host';
+          host.title = c.host || '';
+          host.textContent = c.host || '—';
+          const bytes = document.createElement('span');
+          bytes.className = 'bytes';
+          bytes.textContent = `↓${fmtBytes(c.down)} ↑${fmtBytes(c.up)}`;
+          row.appendChild(host);
+          row.appendChild(bytes);
+          frag.appendChild(row);
+        });
+        el.connList.appendChild(frag);
+      }
+    }
+    const modeText = (st.routeMode === 'global') ? '全局代理' : '智能分流（国内直连）';
+    const tunText = st.tunMode ? ' · TUN 已接管全进程' : '';
+    const tunPendingText = (st.tunPending && !st.tunMode) ? ' · TUN 需管理员，请点 TUN 开关重新提权' : '';
+    if (st.error) {
+      el.msg.textContent = st.error;
+      el.msg.style.color = 'var(--err)';
+    } else if (!running) {
+      el.msg.textContent = profileName
+        ? `就绪（${profileName}）· ${modeText}${tunText}${tunPendingText} · 端口启动后分配（优先 2080）`
+        : '还没有节点，先在左边部署一个';
+      el.msg.style.color = tunPendingText ? 'var(--warn, #e5a93c)' : '';
+      el.msg.title = tunPendingText
+        ? '开机自启默认以普通权限运行，如需开启 TUN 请勾选 TUN 开关完成 UAC 提权'
+        : '端口被占用时会自动顺延到下一个空闲端口';
+    } else {
+      el.msg.textContent = `127.0.0.1:${st.mixedPort} · ${modeText}${tunText}${tunPendingText} · ${st.version || ''}`;
+      el.msg.style.color = tunPendingText ? 'var(--warn, #e5a93c)' : '';
+      el.msg.title = tunPendingText
+        ? '开机自启默认以普通权限运行，如需开启 TUN 请勾选 TUN 开关完成 UAC 提权'
+        : `浏览器/工具填 127.0.0.1:${st.mixedPort} 即可走这个节点`;
+    }
+
+    // 延迟结果常驻显示，不随每秒刷新消失
+    if (el.delayLabel) {
+      el.delayLabel.textContent = delayText;
+      el.delayLabel.style.color = delayText ? (delayOk ? 'var(--ok)' : 'var(--err)') : '';
+    }
+  }
+
+  async function refresh() {
+    const a = api();
+    if (!a || !a.ProxyStatusNow) return;
+    try { render(await a.ProxyStatusNow()); } catch (e) { /* 窗口刚起 */ }
+  }
+
+  async function toggle() {
+    const a = api();
+    if (!a || busy) return;
+    busy = true;
+    el.toggle.disabled = true;
+    try {
+      if (running) {
+        render(await a.Disconnect());
+      } else {
+        if (!profileName) throw new Error('还没有节点，先部署一个');
+        render(await a.StartProxy(profileName));
+        try { el.sysProxy.checked = await a.SystemProxyOn(); } catch (e) {}
+      }
+    } catch (e) {
+      el.msg.textContent = String(e && e.message ? e.message : e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      busy = false;
+      el.toggle.disabled = false;
+      refresh();
+      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 900);
+    }
+  }
+
+  async function switchNode() {
+    const a = api();
+    if (!a || !running || busy) return;
+    busy = true;
+    el.switchBtn.disabled = true;
+    try {
+      render(await a.SwitchProxyNode(el.nodeSel.value));
+    } catch (e) {
+      el.msg.textContent = String(e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      busy = false;
+      el.switchBtn.disabled = false;
+      refresh();
+    }
+  }
+
+  async function toggleSysProxy() {
+    const a = api();
+    if (!a || !running || busy) return;
+    busy = true;
+    el.sysProxy.disabled = true;
+    try {
+      await a.SetSystemProxy(el.sysProxy.checked);
+      render(await a.ProxyStatusNow());
+    } catch (e) {
+      el.msg.textContent = '系统代理设置失败：' + String(e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      busy = false;
+      refresh();
+    }
+  }
+
+  async function probeDelay() {
+    const a = api();
+    if (!a || !running) return;
+    el.delayBtn.disabled = true;
+    el.delayBtn.textContent = '测试中…';
+    try {
+      const ms = await a.ProbeDelay(el.nodeSel.value);
+      delayText = `${el.nodeSel.value} ${ms} ms`;
+      delayOk = true;
+    } catch (e) {
+      delayText = '延迟测试失败';
+      delayOk = false;
+      el.msg.textContent = String(e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      el.delayBtn.disabled = false;
+      el.delayBtn.textContent = '测延迟';
+      refresh();
+    }
+  }
+
+  async function changeRouteMode() {
+    const a = api();
+    if (!a || !a.SetRouteMode || busy) return;
+    busy = true;
+    el.routeMode.disabled = true;
+    try {
+      render(await a.SetRouteMode(el.routeMode.value));
+    } catch (e) {
+      el.msg.textContent = '切换分流模式失败：' + String(e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      busy = false;
+      el.routeMode.disabled = false;
+      refresh();
+    }
+  }
+
+  async function toggleTunMode() {
+    const a = api();
+    if (!a || !a.SetTunMode || busy) return;
+    const want = el.tunMode.checked;
+    if (want && window.vpsladderModal) {
+      let elevated = false;
+      try { if (a.IsAdmin) elevated = await a.IsAdmin(); } catch (e) {}
+      if (elevated) {
+        const ok = await window.vpsladderModal({
+          title: '确认开启 TUN 模式',
+          html: '<p>TUN 模式会创建虚拟网卡接管全机 TCP/UDP 流量，可能短暂影响正在运行的 VPN 或远程连接（已默认排除常见私网与 Radmin 网段）。</p><p class="dim">开启后将自动执行 6 秒双路连通性自检，若直连或代理异常将自动关闭回滚，避免断网。</p>',
+          buttons: [
+            { label: '取消', value: false, ghost: true },
+            { label: '开启 TUN', value: true, primary: true },
+          ],
+        });
+        if (!ok) {
+          el.tunMode.checked = false;
+          return;
+        }
+      }
+    }
+    busy = true;
+    el.tunMode.disabled = true;
+    try {
+      render(await a.SetTunMode(want));
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      el.tunMode.checked = !want;
+      if (msg.indexOf('NEED_ADMIN:') === 0 && window.vpsladderModal && a.RelaunchAsAdmin) {
+        const go = await window.vpsladderModal({
+          title: 'TUN 模式需要管理员权限',
+          html: '<p>TUN 模式会在 Windows 创建虚拟网卡（wintun）以接管游戏、终端与全部桌面软件流量，必须以管理员身份运行（可能短暂影响 VPN / 远程连接）。</p><p class="dim">点击下方按钮将通过系统 UAC 提权并重启 vpsladder，开启后会自动做 6 秒连通性自检并在异常时自动回滚。</p>',
+          buttons: [
+            { label: '取消', value: false, ghost: true },
+            { label: '以管理员身份重启', value: true, primary: true },
+          ],
+        });
+        if (go) {
+          try {
+            await a.RelaunchAsAdmin(true);
+          } catch (e2) {
+            el.msg.textContent = '提权重启失败：' + String(e2);
+            el.msg.style.color = 'var(--err)';
+          }
+        }
+      } else {
+        el.msg.textContent = msg;
+        el.msg.style.color = 'var(--err)';
+        if (want && window.vpsladderModal) {
+          window.vpsladderModal({
+            title: 'TUN 模式已自动回滚',
+            html: `<p>${esc(msg)}</p>`,
+            buttons: [{ label: '知道了', value: true, primary: true }],
+          });
+        }
+      }
+    } finally {
+      busy = false;
+      el.tunMode.disabled = false;
+      refresh();
+    }
+  }
+
+  el.toggle.addEventListener('click', toggle);
+  el.switchBtn.addEventListener('click', switchNode);
+  if (el.routeMode) el.routeMode.addEventListener('change', changeRouteMode);
+  el.sysProxy.addEventListener('change', toggleSysProxy);
+  if (el.tunMode) el.tunMode.addEventListener('change', toggleTunMode);
+  el.delayBtn.addEventListener('click', probeDelay);
+
+  if (el.resetTraffic) {
+    el.resetTraffic.addEventListener('click', async () => {
+      const a = api();
+      if (!a || !a.ResetTraffic) return;
+      await a.ResetTraffic();
+      refresh();
+    });
+  }
+
+  window.vpsladderSetProfile = (name) => { profileName = name; refresh(); };
+  window.vpsladderProxyRefresh = refresh;
+
+  // 从节点列表点「使用」时直接起这个节点
+  window.vpsladderStartProxy = async (name) => {
+    const a = api();
+    if (!a || busy) return;
+    if (running) {
+      el.msg.textContent = '已经在运行，先点「停止」再切换节点';
+      return;
+    }
+    profileName = name || profileName;
+    busy = true;
+    el.toggle.disabled = true;
+    try {
+      render(await a.StartProxy(profileName));
+      try { el.sysProxy.checked = await a.SystemProxyOn(); } catch (e) {}
+    } catch (e) {
+      el.msg.textContent = String(e && e.message ? e.message : e);
+      el.msg.style.color = 'var(--err)';
+    } finally {
+      busy = false;
+      el.toggle.disabled = false;
+      refresh();
+      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 900);
+    }
+  };
+
+  if (window.vpsladderProfiles) profileName = window.vpsladderProfiles() || '';
+
+  refresh();
+  setInterval(refresh, 1000);
+})();
