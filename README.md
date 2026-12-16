@@ -42,7 +42,7 @@
 2. 点抽屉底部 **开始部署**，看右栏进度和日志；部署成功抽屉自动收起；
 3. 完成后在「部署完成」卡片里 **复制** `vless://` / `hysteria2://`，或直接打开产物目录拿 `mihomo.yaml`。
 
-界面分三块：最左是「我的节点」竖列（点一下直接用这个节点跑代理，悬停出「⋯」菜单：验证/二维码/导出/卸载），右侧上「本地代理」看速率曲线、下「本机代理状态」看每个端口出口，最下面「运行日志」默认收起、部署时自动展开。
+界面分三块：最左是「我的节点」竖列（高亮标识当前运行/选中节点，运行中点击另一节点可直接平滑切换并保留系统代理与 TUN 状态，悬停出「⋯」菜单：分享管理/验证/二维码/导出/卸载），右侧上「本地代理」显示当前运行节点与速率曲线、下「本机代理状态」按当前运行节点校验每个端口出口，最下面「运行日志」默认收起、部署时自动展开。
 
 要点：
 
@@ -159,7 +159,7 @@ $env:VPSLADDER_SECRET = '你的root密码'
 | 出口 IP | 经过这个端口出去的网站看到的地址 |
 | 位置 | Cloudflare 边缘机房（US/LAX） |
 | Google | 访问 `google.com/generate_204` 的状态码，204 = 能翻 |
-| 结论 | 出口 IP 等于节点地址且 Google 通 → 「走的是本节点」 |
+| 结论 | 出口 IP 匹配当前运行（或基准）节点且 Google 204 → 「本节点」；命中其它已保存节点 → 「节点:<名称>」；若为本机活跃监听端口（如 NAT/IPv6 出口不同）且 Google 204 → 「可出网」 |
 
 三个判定缺一不可：**端口在听**（客户端活着）、**出口 IP 对**（流量确实走 VPS）、**Google 204**（真的能翻）。
 同一台 VPS 上的旧客户端会显示相同出口，要区分新旧就看端口号。
@@ -334,8 +334,8 @@ go vet ./... ; go test -count=1 ./...
 Push-Location desktop; go vet ./... ; go test -count=1 ./...; Pop-Location
 # 3. 先提交并打附注标签，确认 git status --short 为空
 git add -A
-git commit -m "chore(release): release v1.6.11"
-git tag -a v1.6.11 -m "v1.6.11: ..."
+git commit -m "chore(release): release v1.6.12"
+git tag -a v1.6.12 -m "v1.6.12: ..."
 # 4. 在干净工作树上构建并打包发布归档（含 SBOM.txt、docs/PROVENANCE.md 与 SHA256SUMS.txt；推送 v* 标签时 .github/workflows/release.yml 也会在 GitHub Actions 自动构建、发布并生成 SLSA Build Level 2 风格溯源证明）
 .\build.ps1 -Package
 # 5. 校验版本号、VCS 戳（vcs.modified=false）与压缩包 SHA-256

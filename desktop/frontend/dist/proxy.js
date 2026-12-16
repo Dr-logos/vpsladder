@@ -34,6 +34,19 @@
   let samples = [];
   let delayText = '';
   let delayOk = true;
+  let stickyMsg = '';
+  let stickyColor = '';
+  let stickyUntil = 0;
+
+  function showStickyMsg(text, color, durationMs) {
+    stickyMsg = text || '';
+    stickyColor = color || '';
+    stickyUntil = text ? (Date.now() + (durationMs || 5000)) : 0;
+    if (el.msg && text) {
+      el.msg.textContent = text;
+      el.msg.style.color = color || '';
+    }
+  }
 
   const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -101,6 +114,11 @@
     if (!st) return;
     if (!st.running) delayText = '';
     running = !!st.running;
+    if (running && st.profile) {
+      profileName = st.profile;
+    } else if (!profileName && st.lastProfile) {
+      profileName = st.lastProfile;
+    }
     el.toggle.textContent = running ? '停止' : '启动';
     el.toggle.classList.toggle('primary', !running);
     el.down.textContent = fmtBytes(st.down) + '/s';
@@ -108,7 +126,16 @@
     el.conn.textContent = '连接 ' + (st.connections || 0);
     el.total.textContent = '累计 ↓' + fmtBytes(st.totalDown) + ' ↑' + fmtBytes(st.totalUp);
     el.uptime.textContent = st.uptime ? '运行 ' + st.uptime : '';
-    el.nodeLabel.textContent = '节点 ' + (st.node || '—');
+    if (running && st.profile) {
+      el.nodeLabel.textContent = `当前节点 ${st.profile} · ${st.node || '—'}`;
+    } else if (profileName) {
+      el.nodeLabel.textContent = `节点 ${profileName} · 未启动`;
+    } else {
+      el.nodeLabel.textContent = '节点 —';
+    }
+    if (window.vpsladderSyncNodeState) {
+      window.vpsladderSyncNodeState(running ? (st.profile || '') : '', profileName);
+    }
     if (el.nodeSel) {
       const avail = Array.isArray(st.nodes) && st.nodes.length ? st.nodes : null;
       Array.from(el.nodeSel.options).forEach((opt) => {
@@ -167,6 +194,9 @@
     if (st.error) {
       el.msg.textContent = st.error;
       el.msg.style.color = 'var(--err)';
+    } else if (stickyMsg && Date.now() < stickyUntil) {
+      el.msg.textContent = stickyMsg;
+      el.msg.style.color = stickyColor;
     } else if (!running) {
       el.msg.textContent = profileName
         ? `就绪（${profileName}）· ${modeText}${tunText}${tunPendingText} · 端口启动后分配（优先 2080）`
@@ -210,13 +240,12 @@
         try { el.sysProxy.checked = await a.SystemProxyOn(); } catch (e) {}
       }
     } catch (e) {
-      el.msg.textContent = String(e && e.message ? e.message : e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6000);
     } finally {
       busy = false;
       el.toggle.disabled = false;
       refresh();
-      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 900);
+      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 1100);
     }
   }
 
@@ -228,8 +257,7 @@
     try {
       render(await a.SwitchProxyNode(el.nodeSel.value));
     } catch (e) {
-      el.msg.textContent = String(e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6000);
     } finally {
       busy = false;
       el.switchBtn.disabled = false;
@@ -246,8 +274,7 @@
       await a.SetSystemProxy(el.sysProxy.checked);
       render(await a.ProxyStatusNow());
     } catch (e) {
-      el.msg.textContent = '系统代理设置失败：' + String(e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg('系统代理设置失败：' + String(e && e.message ? e.message : e), 'var(--err)', 6000);
     } finally {
       busy = false;
       refresh();
@@ -266,8 +293,7 @@
     } catch (e) {
       delayText = '延迟测试失败';
       delayOk = false;
-      el.msg.textContent = String(e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6000);
     } finally {
       el.delayBtn.disabled = false;
       el.delayBtn.textContent = '测延迟';
@@ -283,8 +309,7 @@
     try {
       render(await a.SetRouteMode(el.routeMode.value));
     } catch (e) {
-      el.msg.textContent = '切换分流模式失败：' + String(e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg('切换分流模式失败：' + String(e && e.message ? e.message : e), 'var(--err)', 6000);
     } finally {
       busy = false;
       el.routeMode.disabled = false;
@@ -334,13 +359,11 @@
           try {
             await a.RelaunchAsAdmin(true);
           } catch (e2) {
-            el.msg.textContent = '提权重启失败：' + String(e2);
-            el.msg.style.color = 'var(--err)';
+            showStickyMsg('提权重启失败：' + String(e2 && e2.message ? e2.message : e2), 'var(--err)', 6000);
           }
         }
       } else {
-        el.msg.textContent = msg;
-        el.msg.style.color = 'var(--err)';
+        showStickyMsg(msg, 'var(--err)', 7000);
         if (want && window.vpsladderModal) {
           window.vpsladderModal({
             title: 'TUN 模式已自动回滚',
@@ -372,31 +395,51 @@
     });
   }
 
-  window.vpsladderSetProfile = (name) => { profileName = name; refresh(); };
+  window.vpsladderSetProfile = (name, force) => {
+    if (!running && (force || !profileName)) {
+      profileName = name || '';
+    } else if (!profileName && name) {
+      profileName = name;
+    }
+    refresh();
+  };
   window.vpsladderProxyRefresh = refresh;
 
-  // 从节点列表点「使用」时直接起这个节点
+  // 从节点列表点击节点：未运行时直接启动；运行中且为不同节点时平滑切换（UX-09）
   window.vpsladderStartProxy = async (name) => {
     const a = api();
     if (!a || busy) return;
-    if (running) {
-      el.msg.textContent = '已经在运行，先点「停止」再切换节点';
+    const target = name || profileName;
+    if (!target) {
+      showStickyMsg('还没有节点，先部署一个', 'var(--err)', 4000);
       return;
     }
-    profileName = name || profileName;
+    if (running && target === profileName) {
+      showStickyMsg(`当前已在运行节点：${target}`, '', 3500);
+      return;
+    }
+    const switching = running && target !== profileName;
+    profileName = target;
     busy = true;
     el.toggle.disabled = true;
+    if (switching) {
+      showStickyMsg(`正在切换至 ${target}…`, 'var(--accent-2, #4f8cff)', 15000);
+    }
     try {
-      render(await a.StartProxy(profileName));
+      const st = (switching && a.SwitchProxyProfile)
+        ? await a.SwitchProxyProfile(target)
+        : await a.StartProxy(target);
+      stickyUntil = 0;
+      stickyMsg = '';
+      render(st);
       try { el.sysProxy.checked = await a.SystemProxyOn(); } catch (e) {}
     } catch (e) {
-      el.msg.textContent = String(e && e.message ? e.message : e);
-      el.msg.style.color = 'var(--err)';
+      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 7000);
     } finally {
       busy = false;
       el.toggle.disabled = false;
       refresh();
-      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 900);
+      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 1100);
     }
   };
 

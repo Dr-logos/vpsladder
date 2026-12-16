@@ -55,8 +55,8 @@ func (a *App) MigrateDataDir(newDir string) (map[string]string, error) {
 		}
 	}
 
-	// 先停代理，避免复制到一半内核还在写文件
-	_, _ = a.StopProxy()
+	// 先断开代理（若系统代理由本程序接管则先还原再停内核），避免复制到一半内核还在写文件或留残指（UX-05）
+	_ = a.Disconnect()
 
 	if err := copyTree(current, target); err != nil {
 		return nil, err

@@ -597,18 +597,24 @@
     try {
       const r = await a.SelfCheck();
       const anyOK = (r.ports || []).some((p) => p.ok);
+      const lvl = (r.summaryLevel === 'ok' || r.summaryLevel === 'warn' || r.summaryLevel === 'bad')
+        ? r.summaryLevel
+        : (anyOK ? 'ok' : 'bad');
       els.scSummary.textContent = r.summary;
-      els.scSummary.className = 'status ' + (anyOK ? 'ok' : 'bad');
+      els.scSummary.className = 'status ' + lvl;
       els.scBody.innerHTML = (r.ports || []).map((p) => {
         let cls = 'idle';
-        if (p.listening) cls = p.ok ? 'ok' : (p.ip ? 'warn' : 'bad');
+        if (p.listening) cls = p.ok ? 'ok' : (p.google === '204' ? 'warn' : 'bad');
         const ip = p.listening ? (p.ip || '—') : '—';
         const loc = p.colo ? p.loc + '/' + p.colo : (p.loc || '—');
         const g = p.google && p.google !== '失败' ? p.google : (p.listening ? '失败' : '—');
         const SHORT = {
           '走的是本节点': '本节点',
+          '本机代理可出网': '可出网',
+          '已保存节点': p.matchedProfile ? ('节点:' + p.matchedProfile) : '其它节点',
           '出口对，但 Google 不通': 'Google 不通',
           '其它出口': '其它出口',
+          '其它出口（Google 不通）': 'Google 不通',
           '拿不到出口信息': '未知',
           '端口在听，但代理不通': '代理不通',
         };
@@ -622,7 +628,10 @@
         </div>`;
       }).join('');
       const portList = (r.ports || []).map((p) => p.port).join('/') || '7890/2080/10811/1080/8889';
-      els.scTime.textContent = `检查时间 ${r.checkedAt} · 基准出口 ${r.expect || '未知'} · 端口 ${portList}`;
+      const baseDesc = r.expectProfile
+        ? `${r.expectProfile}${r.expect ? ' (' + r.expect + ')' : ''}`
+        : (r.expect || '未知');
+      els.scTime.textContent = `检查时间 ${r.checkedAt} · 基准节点 ${baseDesc} · 端口 ${portList}`;
     } catch (e) {
       els.scSummary.textContent = '自检失败：' + String(e);
       els.scSummary.className = 'status bad';
@@ -630,6 +639,36 @@
   }
 
   /* ---------------- 历史 ---------------- */
+
+  let runningProfileName = '';
+  let selectedProfileName = '';
+
+  function resolvePreferredProfile(names, currentSelected, runningProf, lastProf) {
+    if (!names || !names.length) return '';
+    if (runningProf && names.indexOf(runningProf) !== -1) return runningProf;
+    if (currentSelected && names.indexOf(currentSelected) !== -1) return currentSelected;
+    if (lastProf && names.indexOf(lastProf) !== -1) return lastProf;
+    return names[0];
+  }
+
+  function syncNodeHighlights() {
+    if (!els.history) return;
+    const nodes = els.history.querySelectorAll('.node-item');
+    nodes.forEach((el) => {
+      const n = el.dataset.profile || '';
+      const isRun = !!(runningProfileName && n === runningProfileName);
+      const isSel = !isRun && !!(selectedProfileName && n === selectedProfileName);
+      el.classList.toggle('running', isRun);
+      el.classList.toggle('selected', isSel);
+      el.title = isRun ? '当前正在运行此节点' : (runningProfileName ? '点击平滑切换到此节点' : '点击使用此节点启动代理');
+    });
+  }
+
+  window.vpsladderSyncNodeState = (runProf, selProf) => {
+    runningProfileName = runProf || '';
+    selectedProfileName = selProf || selectedProfileName;
+    syncNodeHighlights();
+  };
 
   async function loadHistory() {
     const a = api();
@@ -639,8 +678,13 @@
       els.history.innerHTML = `<p class="empty">读取失败：${esc(String(e))}</p>`;
       return;
     }
-    firstProfile = list.length ? list[0].connection.name : '';
-    if (window.vpsladderSetProfile) window.vpsladderSetProfile(firstProfile);
+    const names = list.map((p) => p.connection.name);
+    firstProfile = names.length ? names[0] : '';
+    let lastProf = '';
+    try { if (a.LastProfile) lastProf = (await a.LastProfile()) || ''; } catch (e) {}
+    const preferred = resolvePreferredProfile(names, selectedProfileName, runningProfileName, lastProf);
+    selectedProfileName = preferred;
+    if (window.vpsladderSetProfile) window.vpsladderSetProfile(preferred, true);
 
     if (!list.length) {
       els.history.innerHTML = '<p class="empty">还没有节点。填四个字段，点「开始部署」。</p>';
@@ -652,14 +696,14 @@
       const isImported = p.source === 'link';
       const item = document.createElement('div');
       item.className = 'node-item';
-      item.title = '点击使用这个节点';
+      item.dataset.profile = name;
       const lat = latencyFor(name);
       const badge = isImported
         ? '<span class="badge-import">导入</span>'
         : (p.attached ? '<span class="badge-attach">挂接</span>' : '');
       const sub = isImported ? esc(p.connection.host) : `${esc(p.connection.host)}:${p.connection.ssh_port || 22}`;
       item.innerHTML = `
-        <span class="node-text"><span class="node-name-row"><b>${esc(name)}</b>${badge}</span><small>${sub}</small></span>
+        <span class="node-text"><span class="node-name-row"><span class="node-dot" aria-hidden="true"></span><b>${esc(name)}</b>${badge}</span><small>${sub}</small></span>
         <span class="node-lat ${lat.cls}">${lat.text}</span>`;
 
       const more = document.createElement('button');
@@ -670,16 +714,20 @@
 
       item.appendChild(more);
       item.onclick = () => {
+        selectedProfileName = name;
+        syncNodeHighlights();
         if (window.vpsladderStartProxy) window.vpsladderStartProxy(name);
         else log('err', '代理模块未就绪');
       };
       els.history.appendChild(item);
     });
+    syncNodeHighlights();
   }
-  // 节点延迟：显示当前协议的结果，单位 ms；未测过显示 —
+  // 节点延迟：按节点分别保留最近一次测速结果，避免切换或单测清空其它节点缓存（UX-10）
   function latencyFor(name) {
-    const d = window.vpsladderDelays;
-    if (!d || d.profile !== name) return { text: '—', cls: '' };
+    const map = window.vpsladderDelayMap || {};
+    const d = map[name];
+    if (!d) return { text: '—', cls: '' };
     const cur = d.now || '';
     const ms = d.items ? d.items[cur] : null;
     if (ms == null) return { text: '—', cls: '' };
@@ -695,14 +743,18 @@
     const btn = els.probeAll;
     if (btn) { btn.disabled = true; btn.textContent = '…'; }
     try {
-      // 代理没开就先拉起来，否则测不了
+      // 代理没开时优先启动当前选中 / 上次使用的节点，而非写死首个节点（UX-08）
       const st0 = await a.ProxyStatusNow();
       if (!st0.running) {
-        const prof = firstProfile || (await a.ListProfiles() || [])[0];
-        const name = prof && prof.connection ? prof.connection.name : prof;
+        const list = (await a.ListProfiles()) || [];
+        const names = list.map((p) => p.connection.name);
+        const lastProf = (st0 && st0.lastProfile) || (a.LastProfile ? await a.LastProfile() : '');
+        const name = resolvePreferredProfile(names, selectedProfileName, '', lastProf);
         if (!name) throw new Error('还没有节点，先部署一个');
         const started = await a.StartProxy(name);
         if (!started || !started.running) throw new Error('代理启动失败');
+        selectedProfileName = name;
+        runningProfileName = name;
         if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
       }
 
@@ -721,8 +773,9 @@
       if (!items) throw lastErr || new Error('测速失败');
 
       const st = await a.ProxyStatusNow();
-      window.vpsladderDelays = {
-        profile: (st && st.profile) ? st.profile : firstProfile,
+      const targetProf = (st && st.profile) ? st.profile : (selectedProfileName || firstProfile);
+      window.vpsladderDelayMap = window.vpsladderDelayMap || {};
+      window.vpsladderDelayMap[targetProf] = {
         now: st ? st.node : '',
         items: items || {},
       };
@@ -730,7 +783,7 @@
       log('err', '延迟检查失败：' + String(e));
       showModal({
         title: '延迟检查失败',
-        html: `<p>${esc(String(e && e.message ? e.message : e))}</p><p class="dim">测延迟需要代理在运行；点「启动」后再试。</p>`,
+        html: `<p>${esc(String(e && e.message ? e.message : e))}</p><p class="dim">此按钮用于测试当前运行节点的协议延迟；点「启动」后再试。</p>`,
         buttons: [{ label: '知道了', value: true, primary: true }],
       });
     } finally {

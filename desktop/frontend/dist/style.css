@@ -358,6 +358,7 @@ button.icon svg { display: block; transform: translateY(1.3px); }
   text-overflow: ellipsis;
 }
 .status.ok { color: var(--ok); }
+.status.warn { color: var(--warn); }
 .status.bad { color: var(--err); }
 
 .log {
@@ -454,6 +455,18 @@ button.icon svg { display: block; transform: translateY(1.3px); }
   transition: border-color .12s, background .12s;
 }
 .node-item:hover { border-color: #2a3749; background: #121a26; }
+.node-item.selected { border-color: rgba(79, 140, 255, .45); background: rgba(79, 140, 255, .07); }
+.node-item.running { border-color: rgba(53, 194, 126, .5); background: rgba(53, 194, 126, .09); }
+.node-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(53, 194, 126, .75);
+  flex: 0 0 auto;
+}
+.node-item.running .node-dot { display: inline-block; }
 
 .node-item b {
   font-size: 12px;

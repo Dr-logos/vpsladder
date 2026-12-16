@@ -75,7 +75,7 @@ vpsladder 本身以 MIT 许可发布（见 [LICENSE](LICENSE)）。本文件列�
 | github.com/wailsapp/go-webview2 | v1.0.22 | MIT | Copyright (c) 2020 John Chadwick; portions (c) 2017 Serge Zaitsev |
 | github.com/wailsapp/wails/v2 | v2.17.2 | MIT | Copyright (c) 2018-Present Lea Anthony |
 
-- 上表与 `v1.6.11` 实测 `go version -m`（`ladder.exe` 4 个、`vpsladder-gui.exe` 22 个，去重共 **23 个**第三方 Go 模块）逐一对齐；`desktop/go.mod` 中另有 9 个 Wails 开发期依赖模块（`gorilla/websocket`、`jchv/go-winloader`、`labstack/echo/v4`、`labstack/gommon`、`leaanthony/gosod`、`mattn/go-colorable`、`mattn/go-isatty`、`valyala/bytebufferpool`、`valyala/fasttemplate`）在生产构建（`-tags production`）下未链接进可执行文件。
+- 上表与 `v1.6.12` 实测 `go version -m`（`ladder.exe` 4 个、`vpsladder-gui.exe` 22 个，去重共 **23 个**第三方 Go 模块）逐一对齐；`desktop/go.mod` 中另有 9 个 Wails 开发期依赖模块（`gorilla/websocket`、`jchv/go-winloader`、`labstack/echo/v4`、`labstack/gommon`、`leaanthony/gosod`、`mattn/go-colorable`、`mattn/go-isatty`、`valyala/bytebufferpool`、`valyala/fasttemplate`）在生产构建（`-tags production`）下未链接进可执行文件。
 - **Go 标准库 / 运行时与 `golang.org/x/*`**：Copyright The Go Authors，BSD-3-Clause（`LICENSES/BSD-3-Clause.txt`），并附带 Google Additional IP Rights Grant（`PATENTS`）。
 - **Apache-2.0 模块**（`fyne.io/systray` 衍生自 `getlantern/systray`、`github.com/tkrajina/go-reflector`）：上游包内均未提供 `NOTICE` 文件，署名以项目名与上游贡献者为准。
 - 各模块的许可证全文见 `LICENSES/`（MIT、BSD-2-Clause、BSD-3-Clause、Apache-2.0），原始 LICENSE 文件保留在其上游仓库与 Go 模块缓存中。

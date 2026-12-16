@@ -1,6 +1,6 @@
 # 安全与保密说明（SECURITY）
 
-本文档说明 `vpsladder`（`v1.6.11` 正式发布版）在凭据保护、通信隔离、服务端最小权限、受控分享隔离、多端协作防护、供应链溯源及已知安全边界方面的设计。安全漏洞上报指引见仓库根目录 [`SECURITY.md`](../SECURITY.md)。
+本文档说明 `vpsladder`（`v1.6.12` 正式发布版）在凭据保护、通信隔离、服务端最小权限、受控分享隔离、多端协作防护、供应链溯源及已知安全边界方面的设计。安全漏洞上报指引见仓库根目录 [`SECURITY.md`](../SECURITY.md)。
 
 ---
 
@@ -58,7 +58,7 @@
 - 节点名净化（`store.slug`）拦截 `.`、`..` 与路径分隔符；`OpenFolder` 拒绝文件与 UNC 路径；导出 zip 净化条目名杜绝 ZipSlip 并强制排除 `profile.json`；单实例互斥量采用严格 SDDL 与本地锁文件防跨权限竞争。
 - 桌面端 Go 后端经 `redactProfile` 向 WebView2 剥离 SSH 密码、私钥、口令及 REALITY 私钥、HY2 主密码；前端配置严格 CSP（`default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'`），全部动态渲染点经 HTML 转义或纯 DOM API 构造，并配置前端静态单测校验 `innerHTML` 赋值与转义守卫。
 - **构建溯源与增强型 SBOM**：正式发布构建统一启用 `-trimpath` 与 `-s -w`（剔除本机源码路径与符号表，保留 Git `vcs.revision` 供溯源），发布归档附带无本机路径的增强型 `SBOM.txt`（含 UTC 构建时间、全部内嵌第三方资产字节数与 SHA-256、以及双二进制完整 `go version -m` 模块清单）、`docs/PROVENANCE.md` 与 `SHA256SUMS.txt`；仓库配置 Dependabot、锁定 Action SHA 的 CI/Release 工作流（含 GitHub Artifact Attestations 构建证明）与锁定版本的 `govulncheck`（双模块可达漏洞为 **0**）。
-- **零遥测边界与外部端点透明**：`vpsladder` 自身不含遥测、统计或向开发者回传数据的逻辑；全部功能性外部网络访问端点（内置 DNS、连通性自检、部署期公网 IP/REALITY 探测、GitHub sing-box 下载与系统包源、以及缺失 WebView2 Runtime 时的 Microsoft 官方引导程序）均已在 `README.md` 逐项列明。
+- **零遥测边界与外部端点透明**：`vpsladder` 自身不含遥测、统计或向开发者回传数据的逻辑；桌面端已移除代理空载期间的周期性外部出口轮询，仅在用户主动触发自检/测速或 TUN 守护校验时发起必要探测；全部功能性外部网络访问端点（内置 DNS、连通性自检、部署期公网 IP/REALITY 探测、GitHub sing-box 下载与系统包源、以及缺失 WebView2 Runtime 时的 Microsoft 官方引导程序）均已在 `README.md` 逐项列明。
 - TUN 模式内嵌的 `wintun.dll` 为 WireGuard LLC 官方签名版本（0.14.1 amd64），默认 `strict_route=false` 并通过 `route_exclude_address` 排除局域网、常见虚拟网卡段与节点自身地址；开启后自动执行 6 秒双路系统栈并发连通性自检（同组多个探测地址并行发起，任一成功即通过并取消其余请求，防单一阻断地址饿死备用地址），异常时自动关闭 TUN 并回滚到普通模式。
 
 ---

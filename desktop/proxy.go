@@ -3,10 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,10 +20,12 @@ import (
 
 // ---- 本地代理运行时状态 ----
 var (
+	proxyOpMu    sync.Mutex // 串行化启停/切换/模式重启等长生命周期操作，防并发竞态（UX-09）
 	proxyMu      sync.Mutex
 	coreMgr      *core.Manager
 	apiCli       *clash.Client
 	proxyProfile string
+	lastProfile  string
 	proxyErr     string
 
 	curUp, curDown     int64
@@ -37,10 +36,7 @@ var (
 
 	stopTraffic context.CancelFunc
 
-	connList        []ConnItem
-	exitIP, exitLoc string
-	exitIsNode      bool
-	exitNodeIP      string
+	connList []ConnItem
 
 	activeRouteMode  = core.RouteModeRule
 	activeTunMode    = false
@@ -48,11 +44,16 @@ var (
 	activeNodes      []string
 )
 
-const systemProxyOverride = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;192.168.*;<local>"
+const (
+	systemProxyOverride = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;192.168.*;<local>"
+	defaultMixedPort    = 2080
+	defaultAPIPort      = 9090
+)
 
 var (
-	mixedPort = 2080
-	apiPort   = 9090
+	mixedPort     = defaultMixedPort
+	apiPort       = defaultAPIPort
+	portAllocator = freePort
 )
 
 // ProxyStatus 是给前端的运行状态快照。
@@ -69,6 +70,7 @@ type ProxyStatus struct {
 	Nodes       []string   `json:"nodes,omitempty"`
 	Uptime      string     `json:"uptime"`
 	Profile     string     `json:"profile"`
+	LastProfile string     `json:"lastProfile,omitempty"`
 	Error       string     `json:"error"`
 	Samples     []int64    `json:"samples"`
 	SysProxy    bool       `json:"sysProxy"`
@@ -77,15 +79,18 @@ type ProxyStatus struct {
 	TunPending  bool       `json:"tunPending"`
 	IsAdmin     bool       `json:"isAdmin"`
 	ConnList    []ConnItem `json:"connList"`
-	ExitIP      string     `json:"exitIP"`
-	ExitLoc     string     `json:"exitLoc"`
-	ExitIsNode  bool       `json:"exitIsNode"`
 }
 
 // StartProxy 用已保存节点启动本地代理内核。
 // 若启用了 TUN 模式，启动后立即执行 6 秒系统栈连通性自检，异常则自动关闭 TUN 并回滚到普通模式。
 func (a *App) StartProxy(name string) (*ProxyStatus, error) {
-	st, tunStarted, routeMode, err := a.startProxyCore(name, true)
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
+	return a.startProxyLockedOp(name)
+}
+
+func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
+	_, tunStarted, routeMode, err := a.startProxyCore(name, true)
 	if err != nil {
 		aiEvent("error", "proxy_start_failed", map[string]any{"profile": name, "error": err.Error()})
 		return nil, err
@@ -94,16 +99,99 @@ func (a *App) StartProxy(name string) (*ProxyStatus, error) {
 		if err := a.runTunWatchdog(
 			routeMode,
 			tunHealthCheck,
-			func() { _, _ = a.StopProxy() },
+			func() { _, _ = a.stopProxyLockedOp() },
 			func() { _, _, _, _ = a.startProxyCore(name, false) },
 		); err != nil {
 			return a.ProxyStatusNow(), err
 		}
+		a.saveLastProfile(name)
 		aiEvent("info", "proxy_started", map[string]any{"profile": name, "tun": true, "routeMode": routeMode})
 		return a.ProxyStatusNow(), nil
 	}
+	a.saveLastProfile(name)
 	aiEvent("info", "proxy_started", map[string]any{"profile": name, "tun": false, "routeMode": routeMode})
-	return st, nil
+	return a.ProxyStatusNow(), nil
+}
+
+// SwitchProxyProfile 在代理运行中一键平滑切换到另一台已保存节点（UX-09）：
+// 保留既有系统代理与 TUN 开关，不触发多余 WinINET 闪烁；若新节点启动失败自动回滚回旧节点。
+func (a *App) SwitchProxyProfile(name string) (*ProxyStatus, error) {
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
+
+	proxyMu.Lock()
+	running := coreMgr != nil && coreMgr.Running()
+	prevProf := proxyProfile
+	proxyMu.Unlock()
+
+	if !running {
+		return a.startProxyLockedOp(name)
+	}
+	if prevProf == name {
+		return a.ProxyStatusNow(), nil
+	}
+
+	wasSys := a.SystemProxyOn()
+	// 仅停内核而不还原系统代理，尽量保持切换过程不触发无谓注册表抖动
+	_, _ = a.stopProxyLockedOp()
+
+	st, err := a.startProxyLockedOp(name)
+	if err == nil {
+		if wasSys && !st.TunMode {
+			_ = a.SetSystemProxy(true)
+			st = a.ProxyStatusNow()
+		}
+		return st, nil
+	}
+
+	// 新节点启动失败：尝试自动回滚到原节点，若回滚也失败则安全释放系统代理避免断网
+	if prevProf != "" {
+		if prevSt, rbErr := a.startProxyLockedOp(prevProf); rbErr == nil {
+			if wasSys && !prevSt.TunMode {
+				_ = a.SetSystemProxy(true)
+			}
+			return a.ProxyStatusNow(), fmt.Errorf("切换到 %s 失败（已自动回滚至 %s）：%w", name, prevProf, err)
+		}
+	}
+	if wasSys {
+		a.restoreSystemProxyIfOwned()
+	}
+	return a.ProxyStatusNow(), fmt.Errorf("切换到 %s 失败：%w", name, err)
+}
+
+func (a *App) isProfileRunning(name string) bool {
+	if name == "" {
+		return false
+	}
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	return coreMgr != nil && coreMgr.Running() && proxyProfile == name
+}
+
+// restartActiveProfileAfterMutation 在覆盖部署或轮换主凭据更新了当前运行节点后，
+// 自动用最新凭据/端口平滑重启本地内核，并保留既有系统代理与 TUN 状态（UX-13 / UX-14）。
+func (a *App) restartActiveProfileAfterMutation(name string) {
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
+
+	proxyMu.Lock()
+	running := coreMgr != nil && coreMgr.Running() && proxyProfile == name
+	proxyMu.Unlock()
+	if !running {
+		return
+	}
+	wasSys := a.SystemProxyOn()
+	_, _ = a.stopProxyLockedOp()
+	st, err := a.startProxyLockedOp(name)
+	if err != nil {
+		if wasSys {
+			a.restoreSystemProxyIfOwned()
+		}
+		return
+	}
+	if wasSys && !st.TunMode {
+		_ = a.SetSystemProxy(true)
+	}
 }
 
 func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, string, error) {
@@ -123,12 +211,8 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		return snapshotLocked(), false, activeRouteMode, nil
 	}
 
-	// 端口被占用时自动顺延，避免与用户已有代理冲突
-	mixedPort = freePort(mixedPort)
-	apiPort = freePort(apiPort)
-	if apiPort == mixedPort {
-		apiPort = freePort(apiPort + 1)
-	}
+	// 每次启动优先从默认端口（2080 / 9090）重新分配，端口释放后自动恢复（UX-12）
+	mixedPort, apiPort = allocateProxyPorts(portAllocator)
 
 	mgr, err := core.New("")
 	if err != nil {
@@ -169,16 +253,17 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		return nil, false, "", err
 	}
 
+	cli := clash.NewWithSecret(apiPort, apiSecret)
 	coreMgr = mgr
-	apiCli = clash.NewWithSecret(apiPort, apiSecret)
+	apiCli = cli
 	activeRouteMode = routeMode
 	activeTunMode = enableTun
 
 	// clash_api 起来要几百毫秒，等它就绪再读当前节点
-	if err := waitAPI(apiCli, 6*time.Second); err != nil {
+	if err := waitAPI(cli, 6*time.Second); err != nil {
 		proxyErr = err.Error()
 	}
-	if node, err := apiCli.Current("proxy"); err == nil {
+	if node, err := cli.Current("proxy"); err == nil {
 		currentNode = node
 	}
 	proxyProfile = p.Connection.Name
@@ -191,21 +276,26 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 	}
 	proxyErr = ""
 	curUp, curDown, connCount = 0, 0, 0
+	connList = nil
 	downSamples = nil
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopTraffic = cancel
-	exitNodeIP = p.Connection.Host
-	go runTrafficLoop(ctx)
-	go runConnLoop(ctx)
-	go runExitLoop(ctx)
+	go runTrafficLoop(ctx, cli)
+	go runConnLoop(ctx, cli)
 
 	time.Sleep(700 * time.Millisecond)
 	return snapshotLocked(), enableTun, routeMode, nil
 }
 
-// StopProxy 停止本地代理内核。
+// StopProxy 停止本地代理内核并彻底清理运行时状态（UX-11）。
 func (a *App) StopProxy() (*ProxyStatus, error) {
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
+	return a.stopProxyLockedOp()
+}
+
+func (a *App) stopProxyLockedOp() (*ProxyStatus, error) {
 	proxyMu.Lock()
 	if stopTraffic != nil {
 		stopTraffic()
@@ -213,14 +303,20 @@ func (a *App) StopProxy() (*ProxyStatus, error) {
 	}
 	mgr := coreMgr
 	coreMgr = nil
+	apiCli = nil
 	prof := proxyProfile
+	proxyProfile = ""
+	currentNode = ""
+	activeNodes = nil
+	connList = nil
+	downSamples = nil
+	curUp, curDown, connCount = 0, 0, 0
 	proxyMu.Unlock()
 
 	if mgr != nil {
 		_ = mgr.Stop()
 	}
 	proxyMu.Lock()
-	curUp, curDown, connCount = 0, 0, 0
 	st := snapshotLocked()
 	proxyMu.Unlock()
 	flushTraffic()
@@ -246,14 +342,12 @@ func snapshotLocked() *ProxyStatus {
 		Node:        currentNode,
 		ConnList:    connList,
 		Profile:     proxyProfile,
+		LastProfile: lastProfile,
 		Error:       proxyErr,
 		RouteMode:   activeRouteMode,
 		TunMode:     activeTunMode,
 		TunPending:  activeTunPending,
 		IsAdmin:     isAdmin(),
-		ExitIP:      exitIP,
-		ExitLoc:     exitLoc,
-		ExitIsNode:  exitIsNode,
 	}
 	if len(activeNodes) > 0 {
 		cp := make([]string, len(activeNodes))
@@ -302,10 +396,10 @@ func waitAPI(cli *clash.Client, timeout time.Duration) error {
 	return fmt.Errorf("clash_api 未就绪（端口 %d）", apiPort)
 }
 
-func runTrafficLoop(ctx context.Context) {
+func runTrafficLoop(ctx context.Context, cli *clash.Client) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	go streamTraffic(ctx)
+	go streamTraffic(ctx, cli)
 
 	proxyMu.Lock()
 	lastSavedUp, lastSavedDown := totalUp, totalDown
@@ -348,13 +442,13 @@ func runTrafficLoop(ctx context.Context) {
 }
 
 // streamTraffic 断开就重连，直到 ctx 结束。
-func streamTraffic(ctx context.Context) {
+func streamTraffic(ctx context.Context, cli *clash.Client) {
 	fails := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := apiCli.Stream(ctx, func(s clash.Sample) {
+		err := cli.Stream(ctx, func(s clash.Sample) {
 			fails = 0
 			proxyMu.Lock()
 			curUp, curDown = s.Up, s.Down
@@ -384,7 +478,7 @@ func streamTraffic(ctx context.Context) {
 	}
 }
 
-func runConnLoop(ctx context.Context) {
+func runConnLoop(ctx context.Context, cli *clash.Client) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	for {
@@ -392,7 +486,7 @@ func runConnLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			conns, err := apiCli.Connections()
+			conns, err := cli.Connections()
 			proxyMu.Lock()
 			if err == nil {
 				connCount = len(conns)
@@ -436,8 +530,9 @@ func (a *App) SwitchProxyNode(node string) (*ProxyStatus, error) {
 func (a *App) ProbeDelay(node string) (int, error) {
 	proxyMu.Lock()
 	cli := apiCli
+	running := coreMgr != nil && coreMgr.Running()
 	proxyMu.Unlock()
-	if cli == nil {
+	if !running || cli == nil {
 		return 0, fmt.Errorf("代理未启动")
 	}
 	return cli.Delay(node, "")
@@ -567,71 +662,24 @@ type proxyReg struct {
 	Server string
 }
 
-// runExitLoop 每 12 秒实测一次出口，判断"现在到底在翻墙还是在国内"。
-func runExitLoop(ctx context.Context) {
-	probe := func() {
-		ip, loc, err := detectExit()
-		proxyMu.Lock()
-		defer proxyMu.Unlock()
-		if err != nil {
-			exitIP, exitLoc, exitIsNode = "", "", false
-			return
-		}
-		exitIP = ip
-		exitLoc = loc
-		exitIsNode = exitNodeIP != "" && ip == exitNodeIP
-	}
-	probe()
-	t := time.NewTicker(12 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			probe()
-		}
-	}
-}
-
-// detectExit 经本地代理端口访问一次 cloudflare trace，拿到出口 IP 与位置。
-func detectExit() (string, string, error) {
-	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
-	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSHandshakeTimeout: 6 * time.Second}
-	defer tr.CloseIdleConnections()
-	cli := &http.Client{Timeout: 9 * time.Second, Transport: tr}
-	resp, err := cli.Get("https://www.cloudflare.com/cdn-cgi/trace")
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	var ip, loc, colo string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "ip="):
-			ip = strings.TrimPrefix(line, "ip=")
-		case strings.HasPrefix(line, "loc="):
-			loc = strings.TrimPrefix(line, "loc=")
-		case strings.HasPrefix(line, "colo="):
-			colo = strings.TrimPrefix(line, "colo=")
-		}
-	}
-	if ip == "" {
-		return "", "", fmt.Errorf("拿不到出口信息")
-	}
-	if colo != "" {
-		loc = strings.TrimSpace(loc + " " + colo)
-	}
-	return ip, loc, nil
-}
-
 // ConnItem 是一条活动连接的摘要。
 type ConnItem struct {
 	Host string `json:"host"`
 	Up   int64  `json:"up"`
 	Down int64  `json:"down"`
+}
+
+// allocateProxyPorts 每次启动优先从默认端口（2080 / 9090）重新探测，避免顺延后永久漂移（UX-12）。
+func allocateProxyPorts(alloc func(int) int) (int, int) {
+	if alloc == nil {
+		alloc = freePort
+	}
+	mp := alloc(defaultMixedPort)
+	ap := alloc(defaultAPIPort)
+	if ap == mp {
+		ap = alloc(ap + 1)
+	}
+	return mp, ap
 }
 
 // freePort 从 want 开始找一个可用端口（最多试 20 个）。
@@ -787,12 +835,13 @@ func (a *App) ResetTraffic() *ProxyStatus {
 	return st
 }
 
-// ProbeAllDelays 测当前配置里所有节点的延迟（key 为节点 tag）。
+// ProbeAllDelays 测当前运行节点配置里所有协议（hy2 / reality）的延迟。
 func (a *App) ProbeAllDelays() (map[string]int, error) {
 	proxyMu.Lock()
 	cli := apiCli
+	running := coreMgr != nil && coreMgr.Running()
 	proxyMu.Unlock()
-	if cli == nil {
+	if !running || cli == nil {
 		return nil, fmt.Errorf("代理未启动")
 	}
 	names, err := cli.NodeNames()

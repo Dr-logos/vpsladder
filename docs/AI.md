@@ -29,7 +29,7 @@ ladder.exe ai logs   [-n 50] [-home DIR] # 最近内核日志 + 事件日志
 ```json
 {
   "time": "2026-12-16T18:00:00+08:00",
-  "version": "1.6.11",
+  "version": "1.6.12",
   "os": "windows",
   "arch": "amd64",
   "dataDir": "C:\\Users\\<you>\\AppData\\Local\\vpsladder",
@@ -50,7 +50,7 @@ ladder.exe ai logs   [-n 50] [-home DIR] # 最近内核日志 + 事件日志
       "updatedAt": "2026-12-16T16:00:00+08:00"
     }
   ],
-  "settings": { "closeAction": "tray", "routeMode": "rule", "tunMode": false },
+  "settings": { "closeAction": "tray", "routeMode": "rule", "tunMode": false, "lastProfile": "rn-1" },
   "runtime": {
     "corePid": 12345,
     "coreRunning": true,
@@ -132,7 +132,7 @@ ladder.exe ai logs   [-n 50] [-home DIR] # 最近内核日志 + 事件日志
 路径：`<数据目录>/logs/events.jsonl`（UTF-8，每行一个 JSON 对象）。
 
 ```json
-{"time":"2026-12-16T18:00:00.000+08:00","level":"info","component":"cli","event":"command","fields":{"command":"ai","exitCode":0,"durationMs":3,"version":"1.6.11"}}
+{"time":"2026-12-16T18:00:00.000+08:00","level":"info","component":"cli","event":"command","fields":{"command":"ai","exitCode":0,"durationMs":3,"version":"1.6.12"}}
 ```
 
 | 字段 | 取值 |

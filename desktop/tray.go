@@ -110,15 +110,11 @@ func (a *App) trayToggleProxy() {
 		a.Disconnect()
 		return
 	}
-	svc, err := a.ensure()
-	if err != nil {
+	name := a.resolvePreferredProfile()
+	if name == "" {
 		return
 	}
-	profs, err := svc.List()
-	if err != nil || len(profs) == 0 {
-		return
-	}
-	_, _ = a.StartProxy(profs[0].Connection.Name)
+	_, _ = a.StartProxy(name)
 }
 
 func (a *App) trayToggleSysProxy() {
@@ -158,7 +154,11 @@ func (a *App) trayRefresh() {
 	if st.TunMode {
 		modeLabel += " · TUN"
 	}
-	systray.SetTooltip(fmt.Sprintf("vpsladder · %s\n%s · %s", title, st.Node, modeLabel))
+	label := st.Node
+	if st.Profile != "" {
+		label = fmt.Sprintf("%s (%s)", st.Profile, st.Node)
+	}
+	systray.SetTooltip(fmt.Sprintf("vpsladder · %s\n%s · %s", title, label, modeLabel))
 }
 
 func humanBytes(n int64) string {

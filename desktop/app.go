@@ -61,6 +61,7 @@ func (a *App) startup(ctx context.Context) {
 	activeRouteMode = s.RouteMode
 	activeTunMode = s.TunMode && isAdmin()
 	activeTunPending = tunPending
+	lastProfile = s.LastProfile
 	proxyMu.Unlock()
 	if tunPending {
 		aiEvent("warn", "tun_needs_admin", map[string]any{"tunModeSetting": true, "isAdmin": false})
@@ -183,6 +184,15 @@ func (a *App) deploy(req service.Request) (*service.Result, error) {
 		return nil, wrapPlanDriftErr(err)
 	}
 	if result != nil {
+		// UX-13：若覆盖部署命中当前正在运行的节点，自动用新凭据/端口平滑重启本地代理并保留系统代理/TUN 状态
+		targetName := result.Profile.Connection.Name
+		if targetName == "" {
+			targetName = req.Name
+			if targetName == "" {
+				targetName = req.Host
+			}
+		}
+		a.restartActiveProfileAfterMutation(targetName)
 		result.Profile = redactProfile(result.Profile)
 	}
 	return result, nil
@@ -247,6 +257,10 @@ func (a *App) uninstallNode(name string, purge bool) error {
 	svc, err := a.ensure()
 	if err != nil {
 		return err
+	}
+	// UX-05：若正在运行该节点，卸载前先安全释放系统代理并停内核，避免卸载后浏览器指向死端口断网
+	if a.isProfileRunning(name) {
+		_ = a.Disconnect()
 	}
 	return svc.Uninstall(context.Background(), name, purge, a.hooks())
 }
@@ -574,6 +588,8 @@ func (a *App) RotateNodeCredentials(nodeName string) (*service.Result, error) {
 		return nil, wrapPlanDriftErr(err)
 	}
 	if res != nil {
+		// UX-14：主凭据已轮换，若当前本地代理正运行该节点，自动平滑重启加载新 UUID / HY2 口令
+		a.restartActiveProfileAfterMutation(nodeName)
 		res.Profile = redactProfile(res.Profile)
 	}
 	aiEvent("info", "rotate_credentials", map[string]any{"profile": nodeName})
@@ -608,23 +624,174 @@ type QRItem struct {
 
 // PortCheck 是单个本地代理端口的探测结果。
 type PortCheck struct {
-	Port      int    `json:"port"`
-	Listening bool   `json:"listening"`
-	IP        string `json:"ip"`
-	Loc       string `json:"loc"`
-	Colo      string `json:"colo"`
-	Google    string `json:"google"`
-	Verdict   string `json:"verdict"`
-	OK        bool   `json:"ok"`
+	Port           int    `json:"port"`
+	Listening      bool   `json:"listening"`
+	IP             string `json:"ip"`
+	Loc            string `json:"loc"`
+	Colo           string `json:"colo"`
+	Google         string `json:"google"`
+	Verdict        string `json:"verdict"`
+	MatchedProfile string `json:"matchedProfile,omitempty"`
+	OK             bool   `json:"ok"`
 }
 
 // SelfCheckResult 是本机代理自检结果。
 type SelfCheckResult struct {
-	Expect    string      `json:"expect"`
-	CheckedAt string      `json:"checkedAt"`
-	Ports     []PortCheck `json:"ports"`
-	AnyListen bool        `json:"anyListen"`
-	Summary   string      `json:"summary"`
+	Expect        string      `json:"expect"`
+	ExpectProfile string      `json:"expectProfile,omitempty"`
+	CheckedAt     string      `json:"checkedAt"`
+	Ports         []PortCheck `json:"ports"`
+	AnyListen     bool        `json:"anyListen"`
+	Summary       string      `json:"summary"`
+	SummaryLevel  string      `json:"summaryLevel"` // ok | warn | bad
+}
+
+var lookupHostIPs = func(host string) []net.IP {
+	ips, _ := net.LookupIP(host)
+	return ips
+}
+
+func canonicalIPString(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+// collectProfileIPs 收集单个节点所有可能的公网出口 IP（直填 IP、HostInfo 公网 IPv4/IPv6、域名解析结果）（UX-03）。
+func collectProfileIPs(p model.Profile, resolver func(string) []net.IP) []string {
+	seen := make(map[string]struct{})
+	addIP := func(raw string) {
+		if c := canonicalIPString(raw); c != "" {
+			seen[c] = struct{}{}
+		}
+	}
+	addIP(p.Connection.Host)
+	addIP(p.Plan.Host)
+	addIP(p.HostInfo.PublicIPv4)
+	addIP(p.HostInfo.PublicIPv6)
+
+	host := strings.TrimSpace(p.Connection.Host)
+	if host == "" {
+		host = strings.TrimSpace(p.Plan.Host)
+	}
+	if host != "" && net.ParseIP(host) == nil && resolver != nil {
+		for _, ip := range resolver(host) {
+			if ip != nil {
+				seen[ip.String()] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for ip := range seen {
+		out = append(out, ip)
+	}
+	return out
+}
+
+// selectSelfCheckBaseline 优先选择当前运行节点 → 上次使用节点 → 列表首个节点作为自检基准（UX-01），
+// 并同时收集其余已保存节点的出口 IP 供辅助识别。
+func selectSelfCheckBaseline(profs []model.Profile, runningProfile, lastProfile string, resolver func(string) []net.IP) (expectProfile, expectHost string, expectIPs []string, otherProfiles map[string]string) {
+	otherProfiles = make(map[string]string)
+	targetName := preferredProfileName(profs, runningProfile, lastProfile)
+	for _, p := range profs {
+		ips := collectProfileIPs(p, resolver)
+		if p.Connection.Name == targetName {
+			expectProfile = p.Connection.Name
+			expectHost = strings.TrimSpace(p.Connection.Host)
+			if expectHost == "" {
+				expectHost = strings.TrimSpace(p.Plan.Host)
+			}
+			expectIPs = ips
+		} else {
+			for _, ip := range ips {
+				if _, exists := otherProfiles[ip]; !exists {
+					otherProfiles[ip] = p.Connection.Name
+				}
+			}
+		}
+	}
+	return expectProfile, expectHost, expectIPs, otherProfiles
+}
+
+// classifyPortCheck 对单个端口的实测结果分级判定（UX-01 / UX-02 / UX-03）。
+func classifyPortCheck(pc PortCheck, activeMixedPort int, expectProfile string, expectIPs []string, otherProfiles map[string]string) PortCheck {
+	if !pc.Listening {
+		pc.Verdict = "未监听"
+		pc.OK = false
+		return pc
+	}
+	if pc.IP == "" {
+		if pc.Verdict == "" {
+			pc.Verdict = "拿不到出口信息"
+		}
+		pc.OK = false
+		return pc
+	}
+	gotIP := canonicalIPString(pc.IP)
+	matchesBaseline := false
+	for _, want := range expectIPs {
+		if gotIP != "" && gotIP == want {
+			matchesBaseline = true
+			break
+		}
+	}
+	googleOK := pc.Google == "204"
+	switch {
+	case matchesBaseline && googleOK:
+		pc.Verdict = "走的是本节点"
+		pc.MatchedProfile = expectProfile
+		pc.OK = true
+	case matchesBaseline:
+		pc.Verdict = "出口对，但 Google 不通"
+		pc.MatchedProfile = expectProfile
+		pc.OK = false
+	case googleOK && activeMixedPort > 0 && pc.Port == activeMixedPort:
+		// NAT / IPv6 双栈 / CDN 域名等导致出口 IP 与节点地址不同，但本程序混合端口确实已通 Google 204
+		pc.Verdict = "本机代理可出网"
+		pc.MatchedProfile = expectProfile
+		pc.OK = true
+	case googleOK:
+		if otherName, ok := otherProfiles[gotIP]; ok {
+			pc.Verdict = "已保存节点"
+			pc.MatchedProfile = otherName
+		} else {
+			pc.Verdict = "其它出口"
+		}
+		pc.OK = false
+	default:
+		pc.Verdict = "其它出口（Google 不通）"
+		pc.OK = false
+	}
+	return pc
+}
+
+// summarizeSelfCheck 汇总所有端口结果，避免有端口正常出网（Google 204）时仍误报红字“没有一条能正常出网”（UX-02）。
+func summarizeSelfCheck(ports []PortCheck, anyListen bool, expectProfile string) (summary, level string) {
+	for _, pc := range ports {
+		if pc.OK {
+			if pc.Verdict == "走的是本节点" {
+				if expectProfile != "" {
+					return fmt.Sprintf("%d 端口正在通过当前节点（%s · %s）出网", pc.Port, expectProfile, pc.IP), "ok"
+				}
+				return fmt.Sprintf("%d 端口正在通过 %s 出网", pc.Port, pc.IP), "ok"
+			}
+			return fmt.Sprintf("%d 端口可正常出网（出口 %s，未能与节点地址直接比对）", pc.Port, pc.IP), "ok"
+		}
+	}
+	for _, pc := range ports {
+		if pc.Listening && pc.Google == "204" {
+			if pc.MatchedProfile != "" {
+				return fmt.Sprintf("%d 端口可正常出网（出口 %s，对应节点 %s）", pc.Port, pc.IP, pc.MatchedProfile), "warn"
+			}
+			return fmt.Sprintf("%d 端口可正常出网（出口 %s，非当前基准节点）", pc.Port, pc.IP), "warn"
+		}
+	}
+	if anyListen {
+		return "端口在监听，但没有一条能正常出网", "bad"
+	}
+	return "没有检测到本地代理端口：客户端没启动，或端口不在常见列表里", "bad"
 }
 
 // SelfCheck 探测本机常见代理端口：是否在监听、出口 IP、能否打开 Google。
@@ -633,14 +800,20 @@ func (a *App) SelfCheck() (*SelfCheckResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	expect := ""
-	if profs, err := svc.List(); err == nil && len(profs) > 0 {
-		expect = profs[0].Connection.Host
-	}
+	profs, _ := svc.List()
 
 	proxyMu.Lock()
 	curPort := mixedPort
+	runningProf := ""
+	activePort := 0
+	if coreMgr != nil && coreMgr.Running() {
+		runningProf = proxyProfile
+		activePort = mixedPort
+	}
 	proxyMu.Unlock()
+
+	expectProfile, expectHost, expectIPs, otherProfiles := selectSelfCheckBaseline(profs, runningProf, a.readSettings().LastProfile, lookupHostIPs)
+
 	ports := selfCheckPorts(curPort)
 	out := make([]PortCheck, len(ports))
 	var wg sync.WaitGroup
@@ -648,33 +821,30 @@ func (a *App) SelfCheck() (*SelfCheckResult, error) {
 		wg.Add(1)
 		go func(idx, port int) {
 			defer wg.Done()
-			out[idx] = probeLocalProxy(port, expect)
+			pc := probeLocalProxy(port)
+			out[idx] = classifyPortCheck(pc, activePort, expectProfile, expectIPs, otherProfiles)
 		}(i, p)
 	}
 	wg.Wait()
 
-	res := &SelfCheckResult{
-		Expect:    expect,
-		CheckedAt: time.Now().Format("15:04:05"),
-		Ports:     out,
-	}
+	anyListen := false
 	for _, pc := range out {
 		if pc.Listening {
-			res.AnyListen = true
-		}
-		if pc.OK {
-			res.Summary = fmt.Sprintf("%d 端口正在通过 %s 出网", pc.Port, pc.IP)
+			anyListen = true
 			break
 		}
 	}
-	if res.Summary == "" {
-		if res.AnyListen {
-			res.Summary = "端口在监听，但没有一条能正常出网"
-		} else {
-			res.Summary = "没有检测到本地代理端口：客户端没启动，或端口不在常见列表里"
-		}
-	}
-	return res, nil
+	summary, level := summarizeSelfCheck(out, anyListen, expectProfile)
+
+	return &SelfCheckResult{
+		Expect:        expectHost,
+		ExpectProfile: expectProfile,
+		CheckedAt:     time.Now().Format("15:04:05"),
+		Ports:         out,
+		AnyListen:     anyListen,
+		Summary:       summary,
+		SummaryLevel:  level,
+	}, nil
 }
 
 func selfCheckPorts(activeMixed int) []int {
@@ -690,7 +860,7 @@ func selfCheckPorts(activeMixed int) []int {
 	return append([]int{activeMixed}, ports...)
 }
 
-func probeLocalProxy(port int, expect string) PortCheck {
+func probeLocalProxy(port int) PortCheck {
 	pc := PortCheck{Port: port}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	conn, err := net.DialTimeout("tcp", addr, 600*time.Millisecond)
@@ -736,18 +906,6 @@ func probeLocalProxy(port int, expect string) PortCheck {
 		_ = gr.Body.Close()
 	} else {
 		pc.Google = "失败"
-	}
-
-	switch {
-	case expect != "" && pc.IP == expect && pc.Google == "204":
-		pc.Verdict = "走的是本节点"
-		pc.OK = true
-	case expect != "" && pc.IP == expect:
-		pc.Verdict = "出口对，但 Google 不通"
-	case pc.IP != "":
-		pc.Verdict = "其它出口"
-	default:
-		pc.Verdict = "拿不到出口信息"
 	}
 	return pc
 }
