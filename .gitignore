@@ -1,0 +1,16 @@
+# 构建产物与本地状态
+ladder.exe
+ladder
+vpsladder-gui.exe
+desktop/desktop.exe
+desktop/build/bin/
+desktop/frontend/wailsjs/
+dryrun-*/
+.tools/
+.uitest/
+desktop/.uitest/
+*.log
+
+# 保留构建所需的图标与 Windows 资源文件（desktop/build/windows/ 已纳入版本控制以保证可复现）
+!desktop/build/appicon.png
+/dist/

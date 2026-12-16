@@ -1,0 +1,64 @@
+//go:build windows
+
+package core
+
+import (
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// CREATE_NO_WINDOW：子进程不分配控制台窗口。
+// 只设 HideWindow 不够——GUI 程序调起控制台程序时仍会先闪一个黑框。
+const (
+	createNoWindow                 = 0x08000000
+	processQueryLimitedInformation = 0x1000
+)
+
+var (
+	// SEC-01: 强制仅从 System32 加载系统 DLL，消除 CWE-427 侧加载风险
+	modKernel32                 = windows.NewLazySystemDLL("kernel32.dll")
+	procOpenProcess             = modKernel32.NewProc("OpenProcess")
+	procQueryFullProcessImgName = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procCloseHandle             = modKernel32.NewProc("CloseHandle")
+)
+
+func hideWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
+
+// isSingBoxProcess 确认指定 PID 对应的映像确为 sing-box.exe，防止 PID 复用误杀无关进程。
+func isSingBoxProcess(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(h)
+
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	r1, _, _ := procQueryFullProcessImgName.Call(
+		h,
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&size)),
+	)
+	if r1 == 0 || size == 0 {
+		return false
+	}
+	name := strings.ToLower(filepath.Base(syscall.UTF16ToString(buf[:size])))
+	return name == "sing-box.exe"
+}
+
+// CoreProcessAlive 报告 pid 对应的进程是否确为 sing-box.exe（供 AI 状态接口使用）。
+func CoreProcessAlive(pid int) bool { return isSingBoxProcess(pid) }

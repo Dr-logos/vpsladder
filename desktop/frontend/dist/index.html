@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss: http://127.0.0.1:* http://wails.localhost:*; object-src 'none'; base-uri 'none';" />
+  <title>vpsladder</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark">VL</div>
+        <div class="brand-text">
+          <h1>vpsladder</h1>
+          <p>地址 · 名称 · 密钥 · 端口，其余交给我</p>
+        </div>
+      </div>
+      <div class="meta">
+        <span id="version" class="hidden"></span>
+        <span id="home" class="hidden"></span>
+        <button id="settingsBtn" class="ghost icon top" type="button" title="设置"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+      </div>
+    </header>
+
+    <main class="layout">
+
+      <!-- 最左：节点竖列 -->
+      <aside class="card nodes-bar">
+        <div class="card-head">
+          <h2>我的节点</h2>
+          <div class="head-actions">
+            <button id="probeAll" class="ghost icon" type="button" title="检查全部协议延迟">⏱</button>
+            <button id="newNodeBtn" class="primary small" type="button" title="新建节点">＋</button>
+          </div>
+        </div>
+        <div id="history" class="node-list">
+          <p class="empty">还没有节点</p>
+        </div>
+        <div class="nodes-foot">
+          <button id="refresh" class="ghost icon" type="button" title="刷新节点列表">⟳</button>
+        </div>
+      </aside>
+
+      <!-- 右侧主区 -->
+      <section class="main-col">
+        <section class="grid">
+          <div class="card proxy">
+            <div class="card-head">
+              <h2>本地代理</h2>
+              <button id="proxyToggle" class="primary" type="button">启动</button>
+            </div>
+            <div class="rate-row">
+              <div class="rate"><span id="rateDown">0 B/s</span><small>下行</small></div>
+              <div class="rate"><span id="rateUp">0 B/s</span><small>上行</small></div>
+            </div>
+            <canvas id="spark" width="640" height="72"></canvas>
+            <div class="proxy-meta">
+              <span id="proxyNodeLabel">节点 —</span>
+              <span id="proxyConn">连接 0</span>
+              <span id="proxyTotal">累计 0 B</span>
+              <button id="resetTraffic" class="icon-inline" type="button" title="清零累计流量">↺</button>
+              <span id="proxyUptime"></span>
+              <span id="proxyDelayLabel" class="delay-badge"></span>
+            </div>
+            <div class="proxy-actions">
+              <select id="proxyNode" title="代理协议">
+                <option value="hy2">Hysteria2</option>
+                <option value="reality">VLESS-REALITY</option>
+              </select>
+              <button id="proxySwitch" class="ghost" type="button">切换</button>
+              <select id="routeMode" title="分流模式：智能分流（国内与局域网直连，海外走代理）或全局代理">
+                <option value="rule">智能分流</option>
+                <option value="global">全局代理</option>
+              </select>
+              <label class="toggle-row" title="修改 Windows 系统代理（WinINET）：浏览器等程序会走本地端口">
+                <span class="switch"><input id="sysProxy" type="checkbox" /><span class="knob"></span></span>
+                <span>系统代理</span>
+              </label>
+              <label class="toggle-row" title="开启虚拟网卡（wintun）接管全部进程 TCP/UDP 流量（含游戏与命令行，需要管理员权限）">
+                <span class="switch"><input id="tunMode" type="checkbox" /><span class="knob"></span></span>
+                <span>TUN 模式</span>
+              </label>
+              <button id="proxyDelay" class="ghost" type="button">测延迟</button>
+            </div>
+            <div id="proxyMsg" class="sc-time"></div>
+
+            <details class="conns">
+              <summary>当前连接 <b id="connCountLabel">0</b></summary>
+              <div id="connList" class="conn-list"><p class="empty">暂无活动连接</p></div>
+            </details>
+          </div>
+
+          <div class="card selfcheck">
+            <div class="card-head">
+              <h2>本机代理状态</h2>
+              <button id="selfcheckBtn" class="ghost" type="button">刷新</button>
+            </div>
+            <div id="scSummary" class="status">检测中…</div>
+            <div id="scBody" class="sc-body"></div>
+            <div id="scTime" class="sc-time"></div>
+          </div>
+        </section>
+
+        <div id="resultCard" class="card hidden">
+          <div class="card-head">
+            <h2 id="resultTitle">部署完成</h2>
+            <button id="openDir" class="ghost" type="button">打开产物目录</button>
+          </div>
+          <div id="chips" class="chips"></div>
+          <p id="resultHint" class="hint hidden"></p>
+          <div id="links" class="links"></div>
+          <div id="files" class="files"></div>
+        </div>
+
+        <details id="consoleBox" class="card console hidden">
+          <summary>
+            <span>运行日志</span>
+            <span id="status" class="status inline">待命</span>
+          </summary>
+          <div class="console-body">
+            <div class="progress"><div id="bar"></div></div>
+            <pre id="log" class="log"></pre>
+            <div class="console-foot">
+              <button id="clearLog" class="ghost" type="button">清空日志</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- 设置抽屉 -->
+  <div id="settingsMask" class="drawer-mask hidden"></div>
+  <aside id="settingsDrawer" class="drawer">
+    <div class="drawer-head">
+      <h2>设置</h2>
+      <button id="settingsClose" class="ghost icon" type="button" title="关闭">×</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="set-row">
+        <div class="set-text"><b>开机自启</b><small>登录 Windows 后自动在托盘运行</small></div>
+        <label class="switch"><input id="setAutostart" type="checkbox" /><span class="knob"></span></label>
+      </div>
+
+      <div class="set-row">
+        <div class="set-text"><b>关闭窗口时</b><small>点窗口右上角 × 之后的行为</small></div>
+        <select id="setCloseAction" class="set-select">
+          <option value="tray">收进托盘</option>
+          <option value="quit">退出程序</option>
+        </select>
+      </div>
+
+
+
+      <div class="set-row">
+        <div class="set-text"><b>数据目录</b><small id="setHome" class="mono ellipsis">—</small></div>
+        <div class="set-btns">
+          <button id="setOpenDir" class="ghost" type="button">打开</button>
+          <button id="setMigrate" class="ghost" type="button">迁移</button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <div class="set-text"><b>配置文件</b><small>把各节点的链接、Clash / sing-box 配置和二维码打包成 zip</small></div>
+        <button id="setExport" class="ghost" type="button">导出</button>
+      </div>
+
+      <div class="set-row">
+        <div class="set-text"><b>版本</b><small id="setVersion">—</small></div>
+        <span id="setKernel" class="set-value mono"></span>
+      </div>
+    </div>
+
+    <div class="drawer-foot">
+      <button id="settingsDone" class="primary" type="button">完成</button>
+    </div>
+  </aside>
+  <!-- 新建节点抽屉 -->
+  <div id="drawerMask" class="drawer-mask hidden"></div>
+  <aside id="drawer" class="drawer drawer-node">
+    <div class="drawer-head">
+      <h2>新建节点</h2>
+      <button id="drawerClose" class="ghost icon" type="button" title="关闭">×</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="seg-tabs cols3" role="tablist">
+        <button id="modeSSH" class="seg-btn active" type="button" role="tab" aria-selected="true">通过 SSH 部署</button>
+        <button id="modeAttach" class="seg-btn" type="button" role="tab" aria-selected="false">挂接已有节点</button>
+        <button id="modeLink" class="seg-btn" type="button" role="tab" aria-selected="false">导入分享链接</button>
+      </div>
+
+      <div id="sshFormPane">
+        <label class="field">
+          <span>VPS 地址</span>
+          <input id="host" type="text" placeholder="203.0.113.10" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="field">
+          <span>节点名称</span>
+          <input id="name" type="text" placeholder="留空则用 VPS 地址" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="field">
+          <span>密钥（root 密码 / 私钥路径 / 私钥内容）</span>
+          <div class="row">
+            <input id="secret" type="password" placeholder="RackNerd 开通邮件里的 root 密码" autocomplete="off" spellcheck="false" />
+            <button id="eye" class="ghost icon" type="button" title="显示/隐藏">显示</button>
+            <button id="pickKey" class="ghost" type="button">选私钥</button>
+          </div>
+        </label>
+
+        <label class="field narrow">
+          <span>SSH 端口</span>
+          <input id="port" type="number" value="22" min="1" max="65535" />
+        </label>
+
+        <details class="advanced">
+          <summary>高级选项</summary>
+          <div class="adv-body">
+            <div class="field">
+              <span>协议</span>
+              <div class="checks">
+                <label class="check"><input id="protoReality" type="checkbox" checked /> VLESS-REALITY</label>
+                <label class="check"><input id="protoHy2" type="checkbox" checked /> Hysteria2</label>
+              </div>
+            </div>
+            <div class="grid2">
+              <label class="field">
+                <span>SSH 用户</span>
+                <input id="user" type="text" value="root" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span>REALITY 端口</span>
+                <input id="realityPort" type="number" placeholder="443" min="1" max="65535" />
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field">
+                <span>Hysteria2 端口</span>
+                <input id="hy2Port" type="number" placeholder="443" min="1" max="65535" />
+              </label>
+              <label class="field">
+                <span>REALITY 伪装域名</span>
+                <input id="sni" type="text" placeholder="留空自动实测" autocomplete="off" spellcheck="false" />
+              </label>
+            </div>
+            <div class="checks">
+              <label class="check"><input id="bbr" type="checkbox" /> 开启全局 BBR（修改系统 sysctl）</label>
+              <label class="check"><input id="insecure" type="checkbox" /> 跳过主机指纹校验</label>
+            </div>
+          </div>
+        </details>
+
+        <p class="hint">首次连接会记录服务器指纹；默认采用独立共存模式（不修改远端已有 sing-box 服务与 APT 源）。</p>
+      </div>
+
+      <div id="attachFormPane" class="hidden">
+        <label class="field">
+          <span>VPS 地址</span>
+          <input id="atHost" type="text" placeholder="203.0.113.10" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="field">
+          <span>密钥（root 密码 / 私钥路径 / 私钥内容）</span>
+          <div class="row">
+            <input id="atSecret" type="password" placeholder="已部署该 VPS 的 root 密码或私钥" autocomplete="off" spellcheck="false" />
+            <button id="atEye" class="ghost icon" type="button" title="显示/隐藏">显示</button>
+            <button id="atPickKey" class="ghost" type="button">选私钥</button>
+          </div>
+        </label>
+
+        <div class="grid2">
+          <label class="field">
+            <span>SSH 端口</span>
+            <input id="atPort" type="number" value="22" min="1" max="65535" />
+          </label>
+          <label class="field">
+            <span>SSH 用户</span>
+            <input id="atUser" type="text" value="root" autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>本地节点名称（可选）</span>
+          <input id="atName" type="text" placeholder="留空则使用远端节点名称" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <details class="advanced">
+          <summary>高级选项</summary>
+          <div class="adv-body">
+            <div class="checks">
+              <label class="check"><input id="atInsecure" type="checkbox" /> 跳过主机指纹校验</label>
+            </div>
+          </div>
+        </details>
+
+        <div class="import-bar">
+          <button id="previewAttachBtn" class="ghost" type="button">连接并读取远端</button>
+          <span class="hint inline-hint">全程只读，不修改远端配置、不重启服务</span>
+        </div>
+
+        <p id="attachError" class="import-err hidden"></p>
+        <div id="attachPreviewBox" class="import-preview hidden">
+          <div id="attachPreviewKV" class="kv-list"></div>
+          <p id="attachDupHint" class="import-warn hidden"></p>
+        </div>
+
+        <p class="hint">挂接会读取远端配置并在本机建档；不会修改远端、不会重启服务、不会更换凭据。需要 SSH root 权限，仅接受已由 vpsladder 管理的节点。</p>
+      </div>
+
+      <div id="linkFormPane" class="hidden">
+        <label class="field">
+          <span>分享链接</span>
+          <textarea id="importLinkInput" class="link-input" rows="5" placeholder="粘贴 vpsladder://import?... 本软件专用链接&#10;或 vless://（REALITY）通用链接" autocomplete="off" spellcheck="false"></textarea>
+        </label>
+        <div class="import-bar">
+          <button id="parseLinkBtn" class="ghost" type="button">解析链接</button>
+          <span class="hint inline-hint">纯本地导入，不连接也不修改任何远端 VPS</span>
+        </div>
+        <p id="importError" class="import-err hidden"></p>
+        <div id="importPreviewBox" class="import-preview hidden">
+          <div id="importPreviewKV" class="kv-list"></div>
+          <label class="field" style="margin-top:10px;margin-bottom:0">
+            <span>保存到本地的名称</span>
+            <input id="importNodeName" type="text" placeholder="节点名称" autocomplete="off" spellcheck="false" />
+          </label>
+          <p id="importDupHint" class="import-warn hidden"></p>
+        </div>
+      </div>
+    </div>
+
+    <div id="drawerFootSSH" class="drawer-foot">
+      <button id="preview" class="ghost" type="button">预演配置</button>
+      <button id="deploy" class="primary" type="button">开始部署</button>
+    </div>
+    <div id="drawerFootAttach" class="drawer-foot hidden">
+      <button id="clearAttachBtn" class="ghost" type="button">清空</button>
+      <button id="confirmAttachBtn" class="primary" type="button" disabled>挂接（不修改远端）</button>
+    </div>
+    <div id="drawerFootLink" class="drawer-foot hidden">
+      <button id="clearImportBtn" class="ghost" type="button">清空</button>
+      <button id="confirmImportBtn" class="primary" type="button" disabled>导入到我的节点</button>
+    </div>
+  </aside>
+
+  <div id="modal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="modalTitle">提示</h3>
+        <button id="modalClose" class="ghost icon" type="button">×</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalActions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+  <script src="proxy.js"></script>
+</body>
+</html>

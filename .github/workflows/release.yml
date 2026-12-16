@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Verify, Build & Attest Release (Windows)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches VERSION
+        shell: pwsh
+        run: |
+          $ver = (Get-Content -Raw VERSION).Trim()
+          $wantTag = "v$ver"
+          if ($env:GITHUB_REF_NAME -ne $wantTag) {
+            throw "Tag '$env:GITHUB_REF_NAME' does not match VERSION '$ver' (expected '$wantTag')"
+          }
+          Write-Host "Verified tag $env:GITHUB_REF_NAME == VERSION $ver"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+
+      - name: Verify Go version
+        shell: pwsh
+        run: go version
+
+      - name: Shell script syntax check
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in \
+            internal/apply/assets/bootstrap.sh \
+            internal/apply/assets/apply.sh \
+            internal/apply/assets/uninstall.sh \
+            internal/apply/assets/share_guard.sh \
+            internal/probe/detect.sh; do
+            echo "Checking $f"
+            sh -n "$f"
+          done
+
+      - name: Frontend JavaScript syntax check
+        shell: pwsh
+        run: |
+          node --check desktop/frontend/dist/app.js
+          node --check desktop/frontend/dist/proxy.js
+
+      - name: Ensure testing package is not linked into production binaries
+        shell: pwsh
+        run: |
+          if ((go list -deps .) -contains 'testing') { throw "root production deps contain testing" }
+          Push-Location desktop
+          try {
+            if ((go list -deps .) -contains 'testing') { throw "desktop production deps contain testing" }
+          } finally { Pop-Location }
+
+      - name: Vet & test root module
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Vet & test desktop module
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Vulnerability scan (govulncheck)
+        shell: pwsh
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          Push-Location desktop
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          Pop-Location
+
+      - name: Install pinned Wails CLI
+        shell: pwsh
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+          $gobin = (go env GOBIN).Trim()
+          if (-not $gobin) { $gobin = Join-Path (go env GOPATH).Trim() "bin" }
+          "$gobin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build & package Windows release archive
+        shell: pwsh
+        run: |
+          .\build.ps1 -Package
+          $ver = (Get-Content -Raw VERSION).Trim()
+          $gotVer = (.\ladder.exe version).Trim()
+          if ($gotVer -ne "vpsladder $ver") { throw "Unexpected CLI version: $gotVer" }
+          $modInfo = go version -m .\ladder.exe
+          if ($modInfo | Select-String 'vcs\.modified=true') { throw "Unexpected vcs.modified=true" }
+          Get-Content .\dist\SHA256SUMS.txt
+
+      - name: Attest build provenance (SLSA Build Level 2)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/vpsladder-*-windows-amd64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content -Raw VERSION).Trim()
+          $zip = "dist/vpsladder-$ver-windows-amd64.zip"
+          $sums = "dist/SHA256SUMS.txt"
+          $sumText = (Get-Content -Raw $sums).Trim()
+          $notes = @(
+            "## vpsladder $env:GITHUB_REF_NAME"
+            ""
+            "### 下载与完整性校验"
+            "本发行包为统一官方版本（自建部署与导入朋友分享链接均使用同一压缩包）："
+            ""
+            '```powershell'
+            "Get-FileHash .\vpsladder-$ver-windows-amd64.zip -Algorithm SHA256"
+            '```'
+            ""
+            '预期校验和（来自 `SHA256SUMS.txt`）：'
+            '```text'
+            $sumText
+            '```'
+            ""
+            "### 重要说明"
+            '- **构建溯源**：本发行包由 GitHub Actions 在干净标签构建，并附带 GitHub Artifact Attestations（SLSA Build Level 2 风格构建证明），可使用 `gh attestation verify` 校验。'
+            '- **Windows SmartScreen 提示**：当前可执行文件尚未购置 Authenticode 代码签名证书，首次运行如遇 SmartScreen 提示“未知发布者”，请先核对上方 SHA-256 校验和无误后点击「更多信息 → 仍要运行」。'
+            '- **收到朋友分享链接**：解压后双击 `vpsladder-gui.exe` → 点击左上角 **＋** → 切换至「导入分享链接」→ 粘贴链接导入后即可启动使用。'
+            '- 完整安全架构、第三方组件溯源与免责声明见压缩包内 `docs/SECURITY.md`、`docs/PROVENANCE.md`、`THIRD_PARTY_NOTICES.md` 与 `SBOM.txt`。'
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          gh release create "$env:GITHUB_REF_NAME" "$zip" "$sums" --verify-tag --title "vpsladder $env:GITHUB_REF_NAME" --notes-file "$notesFile"
