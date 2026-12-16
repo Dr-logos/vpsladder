@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	fyne.io/systray v1.12.2
 	github.com/wailsapp/wails/v2 v2.17.2
-	golang.org/x/sys v0.48.0
+	golang.org/x/sys v0.51.0
 	vpsladder v0.0.0
 )
 
