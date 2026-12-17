@@ -399,11 +399,9 @@ func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 			Danger:  view.Running,
 		},
 		{
-			Action:    trayPopupActShow,
-			Label:     "显示主窗口",
-			Badge:     "左键",
-			BadgeKind: "muted",
-			Rect:      winRect{Left: pad, Top: s(162), Right: innerR, Bottom: s(196)},
+			Action: trayPopupActShow,
+			Label:  "显示主窗口",
+			Rect:   winRect{Left: pad, Top: s(162), Right: innerR, Bottom: s(196)},
 		},
 		{
 			Action:    trayPopupActSysProxy,
