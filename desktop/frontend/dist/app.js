@@ -2425,6 +2425,14 @@
   window.vpsladderProfiles = () => firstProfile;
   window.vpsladderModal = showModal;
   window.vpsladderApplyLatencies = applyLatencyPayload;
+  window.vpsladderProfileProtocols = (name) => {
+    const plan = (name && profilePlans[name]) || null;
+    if (!plan) return [];
+    const list = [];
+    if (plan.use_reality) list.push('reality');
+    if (plan.use_hy2) list.push('hy2');
+    return list;
+  };
 
   window.addEventListener('DOMContentLoaded', init);
   if (document.readyState !== 'loading') init();

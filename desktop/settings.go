@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -16,10 +17,12 @@ const (
 )
 
 type settings struct {
-	CloseAction string `json:"closeAction"`           // tray | quit
-	RouteMode   string `json:"routeMode"`             // rule（默认智能分流）| global（全局代理）
-	TunMode     bool   `json:"tunMode"`               // TUN 虚拟网卡模式（需管理员）
-	LastProfile string `json:"lastProfile,omitempty"` // 上次启动使用的节点名（UX-07）
+	CloseAction  string            `json:"closeAction"`            // tray | quit
+	RouteMode    string            `json:"routeMode"`              // rule（默认智能分流）| global（全局代理）
+	TunMode      bool              `json:"tunMode"`                // TUN 虚拟网卡模式（需管理员）
+	LastProfile  string            `json:"lastProfile,omitempty"`  // 上次启动使用的节点名（UX-07）
+	Protocols    map[string]string `json:"protocols,omitempty"`    // 按节点保存首选协议：profileName -> "reality" | "hy2"
+	LastProtocol string            `json:"lastProtocol,omitempty"` // 全局兜底协议偏好
 }
 
 func (a *App) settingsPath() (string, error) {
@@ -88,6 +91,113 @@ func (a *App) IsAdmin() bool { return isAdmin() }
 
 // LastProfile 返回上次成功启动代理时记录的节点名。
 func (a *App) LastProfile() string { return a.readSettings().LastProfile }
+
+// validProtocol 校验协议标识是否合法。
+func validProtocol(proto string) bool {
+	return proto == "reality" || proto == "hy2"
+}
+
+// planSupportsProtocol 判断节点配置是否启用了指定协议。
+func planSupportsProtocol(p model.Plan, proto string) bool {
+	switch proto {
+	case "reality":
+		return p.UseReality
+	case "hy2":
+		return p.UseHy2
+	default:
+		return false
+	}
+}
+
+// preferredProtocolForPlan 按「该节点已保存偏好 → 全局上次偏好 → REALITY 优先 → Hysteria2」解析启动默认协议。
+func preferredProtocolForPlan(p model.Plan, profName string, saved map[string]string, lastProto string) string {
+	if profName != "" && saved != nil {
+		if want := saved[profName]; validProtocol(want) && planSupportsProtocol(p, want) {
+			return want
+		}
+	}
+	if validProtocol(lastProto) && planSupportsProtocol(p, lastProto) {
+		return lastProto
+	}
+	if p.UseReality {
+		return "reality"
+	}
+	if p.UseHy2 {
+		return "hy2"
+	}
+	return ""
+}
+
+func (a *App) saveProfileProtocol(profName, proto string) error {
+	if !validProtocol(proto) {
+		return fmt.Errorf("未知协议 %q", proto)
+	}
+	s := a.readSettings()
+	if s.Protocols == nil {
+		s.Protocols = make(map[string]string)
+	}
+	changed := s.LastProtocol != proto
+	s.LastProtocol = proto
+	if profName != "" && s.Protocols[profName] != proto {
+		s.Protocols[profName] = proto
+		changed = true
+	}
+	proxyMu.Lock()
+	if savedProtocols == nil {
+		savedProtocols = make(map[string]string)
+	}
+	if profName != "" {
+		savedProtocols[profName] = proto
+	}
+	savedLastProtocol = proto
+	proxyMu.Unlock()
+	if !changed {
+		return nil
+	}
+	return a.writeSettings(s)
+}
+
+// SetProfileProtocol 设置指定节点的首选协议并持久化：
+// - 若该节点当前正在运行，立即经 clash_api 无缝热切换（无需停止代理）；
+// - 若当前未运行（或运行的是其它节点），仅保存偏好供该节点下次启动时自动生效。
+func (a *App) SetProfileProtocol(name, proto string) (*ProxyStatus, error) {
+	if !validProtocol(proto) {
+		return nil, fmt.Errorf("未知协议 %q", proto)
+	}
+	if name == "" {
+		return nil, fmt.Errorf("请先选择一个节点")
+	}
+	svc, err := a.ensure()
+	if err != nil {
+		return nil, err
+	}
+	p, err := svc.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	if !planSupportsProtocol(p.Plan, proto) {
+		return nil, fmt.Errorf("节点 %s 未启用 %s 协议", name, protoDisplayName(proto))
+	}
+	if a.isProfileRunning(name) {
+		return a.SwitchProxyNode(proto)
+	}
+	if err := a.saveProfileProtocol(name, proto); err != nil {
+		return nil, err
+	}
+	aiEvent("info", "profile_protocol_saved", map[string]any{"profile": name, "protocol": proto, "running": false})
+	return a.ProxyStatusNow(), nil
+}
+
+func protoDisplayName(proto string) string {
+	switch proto {
+	case "reality":
+		return "VLESS-REALITY"
+	case "hy2":
+		return "Hysteria2"
+	default:
+		return proto
+	}
+}
 
 func (a *App) saveLastProfile(name string) {
 	if name == "" {

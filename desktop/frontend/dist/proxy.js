@@ -36,9 +36,29 @@
   let delayProfile = '';
   let delayOk = true;
   let probingSingle = false;
+  let switchingNode = false;
+  let lastRenderedProfile = '';
+  let lastRenderedNode = '';
+  let lastAutoNoticeSeq = 0;
   let stickyMsg = '';
   let stickyColor = '';
   let stickyUntil = 0;
+
+  function protoName(p) {
+    if (p === 'reality') return 'VLESS-REALITY';
+    if (p === 'hy2') return 'Hysteria2';
+    return p || '—';
+  }
+
+  function resolveStoppedProtocol(name, st, avail) {
+    const list = Array.isArray(avail) && avail.length ? avail : ['reality', 'hy2'];
+    const saved = (st && st.protocols && name) ? st.protocols[name] : '';
+    if (saved && list.indexOf(saved) !== -1) return saved;
+    const last = (st && st.lastProtocol) || '';
+    if (last && list.indexOf(last) !== -1) return last;
+    if (list.indexOf('reality') !== -1) return 'reality';
+    return list[0] || '';
+  }
 
   function showStickyMsg(text, color, durationMs) {
     stickyMsg = text || '';
@@ -134,10 +154,25 @@
     el.conn.textContent = '连接 ' + (st.connections || 0);
     el.total.textContent = '累计 ↓' + fmtBytes(st.totalDown) + ' ↑' + fmtBytes(st.totalUp);
     el.uptime.textContent = st.uptime ? '运行 ' + st.uptime : '';
+    if (st.autoNotice && st.autoNoticeSeq && st.autoNoticeSeq !== lastAutoNoticeSeq) {
+      lastAutoNoticeSeq = st.autoNoticeSeq;
+      showStickyMsg(st.autoNotice, 'var(--warn, #f0b429)', 9000);
+    }
+
+    const avail = (running && Array.isArray(st.nodes) && st.nodes.length)
+      ? st.nodes
+      : ((profileName && window.vpsladderProfileProtocols) ? window.vpsladderProfileProtocols(profileName) : null);
+    const hasAvail = Array.isArray(avail) && avail.length > 0;
+    const effectiveNode = running
+      ? (st.node || '')
+      : resolveStoppedProtocol(profileName, st, hasAvail ? avail : null);
+
     if (running && st.profile) {
       el.nodeLabel.textContent = `当前节点 ${st.profile} · ${st.node || '—'}`;
     } else if (profileName) {
-      el.nodeLabel.textContent = `节点 ${profileName} · 未启动`;
+      el.nodeLabel.textContent = effectiveNode
+        ? `节点 ${profileName} · 默认 ${effectiveNode} · 未启动`
+        : `节点 ${profileName} · 未启动`;
     } else {
       el.nodeLabel.textContent = '节点 —';
     }
@@ -145,15 +180,23 @@
       window.vpsladderSyncNodeState(running ? (st.profile || '') : '', profileName);
     }
     if (el.nodeSel) {
-      const avail = Array.isArray(st.nodes) && st.nodes.length ? st.nodes : null;
       Array.from(el.nodeSel.options).forEach((opt) => {
-        opt.disabled = !!(running && avail && avail.indexOf(opt.value) === -1);
+        opt.disabled = !!(hasAvail && avail.indexOf(opt.value) === -1);
       });
-      if (running && st.node && (!avail || avail.indexOf(st.node) !== -1)) {
-        el.nodeSel.value = st.node;
+      const focused = (document.activeElement === el.nodeSel);
+      const changedOnBackend = (profileName !== lastRenderedProfile) || (effectiveNode !== lastRenderedNode);
+      if (!switchingNode && !focused && effectiveNode && (!hasAvail || avail.indexOf(effectiveNode) !== -1)) {
+        if (changedOnBackend || el.nodeSel.value !== effectiveNode) {
+          el.nodeSel.value = effectiveNode;
+        }
       }
-      if (el.switchBtn && !busy) {
-        el.switchBtn.disabled = !!(running && avail && avail.length <= 1);
+      if (!switchingNode) {
+        lastRenderedProfile = profileName;
+        lastRenderedNode = effectiveNode;
+        el.nodeSel.disabled = !profileName || (hasAvail && avail.length === 0);
+      }
+      if (el.switchBtn && !busy && !switchingNode) {
+        el.switchBtn.disabled = !profileName || (hasAvail && avail.length <= 1);
       }
     }
     el.sysProxy.checked = !!st.sysProxy;
@@ -257,20 +300,45 @@
     }
   }
 
-  async function switchNode() {
+  async function applyProtocolSelection(want) {
     const a = api();
-    if (!a || !running || busy) return;
-    busy = true;
-    el.switchBtn.disabled = true;
+    if (!a || busy || switchingNode) return;
+    if (!profileName) {
+      showStickyMsg('还没有节点，先部署一个', 'var(--err)', 4500);
+      return;
+    }
+    const prev = lastRenderedNode;
+    switchingNode = true;
+    if (el.nodeSel) el.nodeSel.disabled = true;
+    if (el.switchBtn) el.switchBtn.disabled = true;
     try {
-      render(await a.SwitchProxyNode(el.nodeSel.value));
+      if (running) {
+        const st = await a.SwitchProxyNode(want);
+        lastRenderedNode = (st && st.node) || want;
+        showStickyMsg(`已热切换至 ${protoName(lastRenderedNode)}（无需断开）`, 'var(--ok)', 4000);
+        render(st);
+      } else if (a.SetProfileProtocol) {
+        const st = await a.SetProfileProtocol(profileName, want);
+        lastRenderedNode = want;
+        showStickyMsg(`已保存 ${profileName} 默认协议：${protoName(want)}（下次启动生效）`, 'var(--ok)', 4500);
+        render(st);
+      } else {
+        throw new Error('协议设置接口未就绪');
+      }
     } catch (e) {
-      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6000);
+      if (el.nodeSel && prev) el.nodeSel.value = prev;
+      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6500);
     } finally {
-      busy = false;
-      el.switchBtn.disabled = false;
+      switchingNode = false;
+      if (el.nodeSel) el.nodeSel.disabled = false;
+      if (el.switchBtn) el.switchBtn.disabled = false;
       refresh();
     }
+  }
+
+  async function switchNode() {
+    if (!el.nodeSel) return;
+    await applyProtocolSelection(el.nodeSel.value);
   }
 
   async function toggleSysProxy() {
@@ -424,6 +492,11 @@
 
   el.toggle.addEventListener('click', toggle);
   el.switchBtn.addEventListener('click', switchNode);
+  if (el.nodeSel) {
+    el.nodeSel.addEventListener('change', () => {
+      applyProtocolSelection(el.nodeSel.value);
+    });
+  }
   if (el.routeMode) el.routeMode.addEventListener('change', changeRouteMode);
   el.sysProxy.addEventListener('change', toggleSysProxy);
   if (el.tunMode) el.tunMode.addEventListener('change', toggleTunMode);

@@ -39,10 +39,15 @@ var (
 
 	connList []ConnItem
 
-	activeRouteMode  = core.RouteModeRule
-	activeTunMode    = false
-	activeTunPending = false
-	activeNodes      []string
+	activeRouteMode   = core.RouteModeRule
+	activeTunMode     = false
+	activeTunPending  = false
+	activeNodes       []string
+	savedProtocols    map[string]string
+	savedLastProtocol string
+	autoNotice        string
+	autoNoticeSeq     int
+	trafficCtx        context.Context
 )
 
 const (
@@ -73,6 +78,21 @@ var (
 		return a.ProxyStatusNow()
 	}
 	isAdminFn = isAdmin
+
+	// P2 启动后单次协议探活与自动回退钩子（测试可替换）
+	postStartGuardWait = 600 * time.Millisecond
+	postStartDelayFn   = func(ctx context.Context, cli *clash.Client, node string) (int, error) {
+		if cli == nil {
+			return 0, fmt.Errorf("clash_api 未就绪")
+		}
+		return cli.DelayContext(ctx, node, "")
+	}
+	postStartSelectFn = func(cli *clash.Client, group, node string) error {
+		if cli == nil {
+			return fmt.Errorf("clash_api 未就绪")
+		}
+		return cli.Select(group, node)
+	}
 )
 
 // tunFallbackError 表示 TUN 自检失败后，watchdog 已将同一节点成功以普通模式重新拉起（F1）。
@@ -91,27 +111,31 @@ func isTunFallbackError(err error) bool {
 
 // ProxyStatus 是给前端的运行状态快照。
 type ProxyStatus struct {
-	Running     bool       `json:"running"`
-	Version     string     `json:"version"`
-	MixedPort   int        `json:"mixedPort"`
-	Up          int64      `json:"up"`
-	Down        int64      `json:"down"`
-	TotalUp     int64      `json:"totalUp"`
-	TotalDown   int64      `json:"totalDown"`
-	Connections int        `json:"connections"`
-	Node        string     `json:"node"`
-	Nodes       []string   `json:"nodes,omitempty"`
-	Uptime      string     `json:"uptime"`
-	Profile     string     `json:"profile"`
-	LastProfile string     `json:"lastProfile,omitempty"`
-	Error       string     `json:"error"`
-	Samples     []int64    `json:"samples"`
-	SysProxy    bool       `json:"sysProxy"`
-	RouteMode   string     `json:"routeMode"`
-	TunMode     bool       `json:"tunMode"`
-	TunPending  bool       `json:"tunPending"`
-	IsAdmin     bool       `json:"isAdmin"`
-	ConnList    []ConnItem `json:"connList"`
+	Running       bool              `json:"running"`
+	Version       string            `json:"version"`
+	MixedPort     int               `json:"mixedPort"`
+	Up            int64             `json:"up"`
+	Down          int64             `json:"down"`
+	TotalUp       int64             `json:"totalUp"`
+	TotalDown     int64             `json:"totalDown"`
+	Connections   int               `json:"connections"`
+	Node          string            `json:"node"`
+	Nodes         []string          `json:"nodes,omitempty"`
+	Protocols     map[string]string `json:"protocols,omitempty"`
+	LastProtocol  string            `json:"lastProtocol,omitempty"`
+	AutoNotice    string            `json:"autoNotice,omitempty"`
+	AutoNoticeSeq int               `json:"autoNoticeSeq,omitempty"`
+	Uptime        string            `json:"uptime"`
+	Profile       string            `json:"profile"`
+	LastProfile   string            `json:"lastProfile,omitempty"`
+	Error         string            `json:"error"`
+	Samples       []int64           `json:"samples"`
+	SysProxy      bool              `json:"sysProxy"`
+	RouteMode     string            `json:"routeMode"`
+	TunMode       bool              `json:"tunMode"`
+	TunPending    bool              `json:"tunPending"`
+	IsAdmin       bool              `json:"isAdmin"`
+	ConnList      []ConnItem        `json:"connList"`
 }
 
 // StartProxy 用已保存节点启动本地代理内核。
@@ -158,19 +182,123 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 		if cur != nil && cur.Profile != "" {
 			a.saveLastProfile(cur.Profile)
 		}
-		aiEvent("info", "proxy_started", map[string]any{"profile": cur.Profile, "tun": true, "routeMode": routeMode})
+		aiEvent("info", "proxy_started", map[string]any{"profile": cur.Profile, "protocol": cur.Node, "tun": true, "routeMode": routeMode})
+		a.launchPostStartProtocolGuard()
 		return cur, nil
 	}
 	// F4：按实际运行的 st.Profile 记录 lastProfile，避免核心已运行其它节点时错写请求参数 name
 	actualProf := ""
+	actualProto := ""
 	if st != nil && st.Profile != "" {
 		actualProf = st.Profile
+		actualProto = st.Node
 	}
 	if actualProf != "" {
 		a.saveLastProfile(actualProf)
 	}
-	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "tun": false, "routeMode": routeMode})
+	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "protocol": actualProto, "tun": false, "routeMode": routeMode})
+	a.launchPostStartProtocolGuard()
 	return proxySnapshotFn(a), nil
+}
+
+// launchPostStartProtocolGuard 在代理稳定启动后异步执行一次轻量协议探活：
+// 若首选协议（如 Hysteria2 UDP）超时且备用协议（如 VLESS-REALITY）可达，自动热切至备用协议并持久化偏好。
+// 每次启动最多回退一次，绝不来回抖动；停机时随 trafficCtx 立即取消。
+func (a *App) launchPostStartProtocolGuard() {
+	proxyMu.Lock()
+	ctx := trafficCtx
+	cli := apiCli
+	prof := proxyProfile
+	initNode := currentNode
+	nodes := append([]string(nil), activeNodes...)
+	running := coreMgr != nil && coreMgr.Running()
+	proxyMu.Unlock()
+	if !running || ctx == nil || cli == nil || prof == "" || initNode == "" || len(nodes) < 2 {
+		return
+	}
+	go a.runPostStartProtocolGuard(ctx, cli, prof, initNode, nodes)
+}
+
+func (a *App) runPostStartProtocolGuard(ctx context.Context, cli *clash.Client, prof, initNode string, nodes []string) {
+	if postStartGuardWait > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(postStartGuardWait):
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	other := ""
+	for _, n := range nodes {
+		if n != initNode {
+			other = n
+			break
+		}
+	}
+	if other == "" {
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	ms, err := postStartDelayFn(probeCtx, cli, initNode)
+	cancel()
+	if err == nil && ms > 0 {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	// 用户如果在此期间已经手动切走了协议，不干扰用户决定
+	proxyMu.Lock()
+	stillSame := proxyProfile == prof && currentNode == initNode && apiCli == cli
+	proxyMu.Unlock()
+	if !stillSame {
+		return
+	}
+
+	fbCtx, fbCancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	fbMS, fbErr := postStartDelayFn(fbCtx, cli, other)
+	fbCancel()
+	if ctx.Err() != nil {
+		return
+	}
+
+	if fbErr == nil && fbMS > 0 {
+		if selErr := postStartSelectFn(cli, "proxy", other); selErr == nil {
+			notice := fmt.Sprintf("%s 探测超时，已自动切换至 %s（%dms）", protoDisplayName(initNode), protoDisplayName(other), fbMS)
+			proxyMu.Lock()
+			if proxyProfile == prof && apiCli == cli {
+				currentNode = other
+				autoNotice = notice
+				autoNoticeSeq++
+			}
+			proxyMu.Unlock()
+			_ = a.saveProfileProtocol(prof, other)
+			aiEvent("warn", "proxy_proto_autofallback", map[string]any{
+				"profile": prof,
+				"from":    initNode,
+				"to":      other,
+				"delayMs": fbMS,
+			})
+			return
+		}
+	}
+
+	notice := fmt.Sprintf("当前协议 %s 探测超时，建议切换为 %s 或检查网络", protoDisplayName(initNode), protoDisplayName(other))
+	proxyMu.Lock()
+	if proxyProfile == prof && apiCli == cli {
+		autoNotice = notice
+		autoNoticeSeq++
+	}
+	proxyMu.Unlock()
+	aiEvent("warn", "proxy_proto_probe_failed", map[string]any{
+		"profile":          prof,
+		"protocol":         initNode,
+		"fallbackProtocol": other,
+	})
 }
 
 // SwitchProxyProfile 在代理运行中一键平滑切换到另一台已保存节点（UX-09）：
@@ -319,6 +447,9 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		return nil, false, "", fmt.Errorf("生成本地 API 鉴权令牌失败：%w", err)
 	}
 	preferNode := currentNode
+	if !validProtocol(preferNode) || !planSupportsProtocol(p.Plan, preferNode) {
+		preferNode = preferredProtocolForPlan(p.Plan, p.Connection.Name, set.Protocols, set.LastProtocol)
+	}
 	var excludeHostIPs []string
 	if enableTun {
 		// 解析域名/已保存公网 IP 并加入 TUN route_exclude_address，避免域名节点出站回环
@@ -368,12 +499,14 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		activeNodes = append(activeNodes, "reality")
 	}
 	proxyErr = ""
+	autoNotice = ""
 	curUp, curDown, connCount = 0, 0, 0
 	connList = nil
 	downSamples = nil
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopTraffic = cancel
+	trafficCtx = ctx
 	go runTrafficLoop(ctx, cli)
 	go runConnLoop(ctx, cli)
 
@@ -404,6 +537,7 @@ func (a *App) stopProxyLockedOp() (*ProxyStatus, error) {
 		stopTraffic()
 		stopTraffic = nil
 	}
+	trafficCtx = nil
 	mgr := coreMgr
 	coreMgr = nil
 	apiCli = nil
@@ -411,6 +545,7 @@ func (a *App) stopProxyLockedOp() (*ProxyStatus, error) {
 	proxyProfile = ""
 	currentNode = ""
 	activeNodes = nil
+	autoNotice = ""
 	connList = nil
 	downSamples = nil
 	curUp, curDown, connCount = 0, 0, 0
@@ -436,21 +571,31 @@ func (a *App) ProxyStatusNow() *ProxyStatus {
 
 func snapshotLocked() *ProxyStatus {
 	st := &ProxyStatus{
-		MixedPort:   mixedPort,
-		Up:          curUp,
-		Down:        curDown,
-		TotalUp:     totalUp,
-		TotalDown:   totalDown,
-		Connections: connCount,
-		Node:        currentNode,
-		ConnList:    connList,
-		Profile:     proxyProfile,
-		LastProfile: lastProfile,
-		Error:       proxyErr,
-		RouteMode:   activeRouteMode,
-		TunMode:     activeTunMode,
-		TunPending:  activeTunPending,
-		IsAdmin:     isAdmin(),
+		MixedPort:     mixedPort,
+		Up:            curUp,
+		Down:          curDown,
+		TotalUp:       totalUp,
+		TotalDown:     totalDown,
+		Connections:   connCount,
+		Node:          currentNode,
+		LastProtocol:  savedLastProtocol,
+		AutoNotice:    autoNotice,
+		AutoNoticeSeq: autoNoticeSeq,
+		ConnList:      connList,
+		Profile:       proxyProfile,
+		LastProfile:   lastProfile,
+		Error:         proxyErr,
+		RouteMode:     activeRouteMode,
+		TunMode:       activeTunMode,
+		TunPending:    activeTunPending,
+		IsAdmin:       isAdmin(),
+	}
+	if len(savedProtocols) > 0 {
+		cp := make(map[string]string, len(savedProtocols))
+		for k, v := range savedProtocols {
+			cp[k] = v
+		}
+		st.Protocols = cp
 	}
 	if len(activeNodes) > 0 {
 		cp := make([]string, len(activeNodes))
@@ -607,26 +752,45 @@ func runConnLoop(ctx context.Context, cli *clash.Client) {
 	}
 }
 
-// SwitchProxyNode 切换当前出站节点（hy2 / reality）。
+// SwitchProxyNode 运行中经 clash_api 无缝热切换出站协议（hy2 / reality），并持久化为当前节点偏好。
 func (a *App) SwitchProxyNode(node string) (*ProxyStatus, error) {
 	proxyMu.Lock()
 	cli := apiCli
+	prof := proxyProfile
+	nodes := append([]string(nil), activeNodes...)
 	running := coreMgr != nil && coreMgr.Running()
 	proxyMu.Unlock()
 	if !running || cli == nil {
 		return nil, fmt.Errorf("代理未启动")
 	}
-	if node != "hy2" && node != "reality" {
+	if !validProtocol(node) {
 		return nil, fmt.Errorf("未知节点 %q", node)
 	}
-	if err := cli.Select("proxy", node); err != nil {
+	if len(nodes) > 0 {
+		supported := false
+		for _, n := range nodes {
+			if n == node {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			return nil, fmt.Errorf("当前节点未启用 %s 协议", protoDisplayName(node))
+		}
+	}
+	if err := postStartSelectFn(cli, "proxy", node); err != nil {
+		aiEvent("error", "proxy_node_switch_failed", map[string]any{"profile": prof, "protocol": node, "error": err.Error()})
 		return nil, err
 	}
 	proxyMu.Lock()
 	currentNode = node
-	st := snapshotLocked()
+	autoNotice = ""
 	proxyMu.Unlock()
-	return st, nil
+	if prof != "" {
+		_ = a.saveProfileProtocol(prof, node)
+	}
+	aiEvent("info", "proxy_node_switched", map[string]any{"profile": prof, "protocol": node})
+	return a.ProxyStatusNow(), nil
 }
 
 // ProbeDelay 测一次节点延迟。

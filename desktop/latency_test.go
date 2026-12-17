@@ -63,6 +63,9 @@ func resetProxyTestState(t *testing.T) {
 	origTunCheck := tunHealthCheck
 	origTunState := latencyTunStateFn
 	origLatRunner := latencyRunner
+	origPSWait := postStartGuardWait
+	origPSDelay := postStartDelayFn
+	origPSSelect := postStartSelectFn
 
 	proxyMu.Lock()
 	origCoreMgr := coreMgr
@@ -73,6 +76,10 @@ func resetProxyTestState(t *testing.T) {
 	origUp, origDown := totalUp, totalDown
 	origMixed, origAPI := mixedPort, apiPort
 	origTun := activeTunMode
+	origSavedProtos := savedProtocols
+	origSavedLastProto := savedLastProtocol
+	origNotice := autoNotice
+	origNoticeSeq := autoNoticeSeq
 	coreMgr = nil
 	apiCli = nil
 	proxyProfile = ""
@@ -81,6 +88,10 @@ func resetProxyTestState(t *testing.T) {
 	activeTunMode = false
 	mixedPort = defaultMixedPort
 	apiPort = defaultAPIPort
+	savedProtocols = nil
+	savedLastProtocol = ""
+	autoNotice = ""
+	autoNoticeSeq = 0
 	proxyMu.Unlock()
 	latencyProbeBusy.Store(false)
 
@@ -93,6 +104,9 @@ func resetProxyTestState(t *testing.T) {
 		tunHealthCheck = origTunCheck
 		latencyTunStateFn = origTunState
 		latencyRunner = origLatRunner
+		postStartGuardWait = origPSWait
+		postStartDelayFn = origPSDelay
+		postStartSelectFn = origPSSelect
 		latencyProbeBusy.Store(false)
 
 		proxyMu.Lock()
@@ -104,6 +118,10 @@ func resetProxyTestState(t *testing.T) {
 		totalUp, totalDown = origUp, origDown
 		mixedPort, apiPort = origMixed, origAPI
 		activeTunMode = origTun
+		savedProtocols = origSavedProtos
+		savedLastProtocol = origSavedLastProto
+		autoNotice = origNotice
+		autoNoticeSeq = origNoticeSeq
 		proxyMu.Unlock()
 	})
 }

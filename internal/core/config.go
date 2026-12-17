@@ -102,7 +102,8 @@ func BuildConfig(p model.Plan, opt Options) ([]byte, error) {
 		opt.APIPort = 9090
 	}
 	if opt.Default == "" {
-		opt.Default = "hy2"
+		// 默认优先选用 TCP VLESS-REALITY（弱网/运营商 UDP 限速下更稳）；若未启用则自动回退到首个可用协议
+		opt.Default = "reality"
 	}
 	routeMode := NormalizeRouteMode(opt.RouteMode)
 

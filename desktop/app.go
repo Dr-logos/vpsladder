@@ -62,6 +62,15 @@ func (a *App) startup(ctx context.Context) {
 	activeTunMode = s.TunMode && isAdmin()
 	activeTunPending = tunPending
 	lastProfile = s.LastProfile
+	if len(s.Protocols) > 0 {
+		savedProtocols = make(map[string]string, len(s.Protocols))
+		for k, v := range s.Protocols {
+			savedProtocols[k] = v
+		}
+	} else {
+		savedProtocols = nil
+	}
+	savedLastProtocol = s.LastProtocol
 	proxyMu.Unlock()
 	if tunPending {
 		aiEvent("warn", "tun_needs_admin", map[string]any{"tunModeSetting": true, "isAdmin": false})

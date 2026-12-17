@@ -66,11 +66,11 @@
               <span id="proxyDelayLabel" class="delay-badge"></span>
             </div>
             <div class="proxy-actions">
-              <select id="proxyNode" title="代理协议">
-                <option value="hy2">Hysteria2</option>
+              <select id="proxyNode" title="代理协议：运行中更改会立即无缝热切换；未运行时更改会保存为该节点下次启动默认协议">
                 <option value="reality">VLESS-REALITY</option>
+                <option value="hy2">Hysteria2</option>
               </select>
-              <button id="proxySwitch" class="ghost" type="button">切换</button>
+              <button id="proxySwitch" class="ghost" type="button" title="应用当前所选协议（运行中热切换，未运行时保存为默认）">切换</button>
               <select id="routeMode" title="分流模式：智能分流（国内与局域网直连，海外走代理）或全局代理">
                 <option value="rule">智能分流</option>
                 <option value="global">全局代理</option>
