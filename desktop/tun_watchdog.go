@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -14,94 +16,181 @@ import (
 	"vpsladder/internal/core"
 )
 
+// tunRoundResult 结构化封装单轮系统栈探针结果，避免 proxyErr / directErr 返回值顺序混淆。
+type tunRoundResult struct {
+	ProxyErr  error
+	DirectErr error
+}
+
+// tunProtoFallbackHooks 定义 TUN 自检轮间的事务型协议热切钩子：
+// 1) OnProxyOnlyFail：仅在第 1 轮直连通过且代理失败时切换运行中 selector，不修改 currentNode 与持久化偏好；
+// 2) OnRecovered：仅在切换后的第 2 轮探测通过时校验同一会话并原子提交 currentNode、提示与持久化偏好。
+type tunProtoFallbackHooks struct {
+	OnProxyOnlyFail func() (attempted bool, fromProto, toProto string)
+	OnRecovered     func(fromProto, toProto string) bool
+}
+
 // tunHealthCheck 是 TUN 启动后的系统栈连通性探针（测试可替换）。
 var (
 	tunHealthCheck        = defaultTunHealthCheck
+	tunRoundCheckFn       = defaultTunRoundProbe
 	tunSettleWait         = 1000 * time.Millisecond
 	tunRetryPause         = 600 * time.Millisecond
+	tunProtoSwitchSettle  = 300 * time.Millisecond
 	tunRoundTimeout       = 5500 * time.Millisecond
 	tunSingleProbeTimeout = 5000 * time.Millisecond
 )
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func defaultTunRoundProbe(ctx context.Context, routeMode string) tunRoundResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	roundCtx, cancel := context.WithTimeout(ctx, tunRoundTimeout)
+	defer cancel()
+
+	var (
+		wg        sync.WaitGroup
+		proxyErr  error
+		directErr error
+	)
+
+	// 1) 验证 TUN 代理通路（海外目标）
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		proxyErr = probeSystemStack(roundCtx, []string{
+			"http://cp.cloudflare.com/generate_204",
+			"https://cp.cloudflare.com/generate_204",
+		})
+	}()
+
+	// 2) 智能分流模式下同时验证 direct 直连通路，防止 direct 拨号全部超时导致国内/本机服务断网
+	if routeMode == core.RouteModeRule {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			directErr = probeSystemStack(roundCtx, []string{
+				"http://connect.rom.miui.com/generate_204",
+				"http://www.baidu.com/",
+			})
+		}()
+	}
+
+	wg.Wait()
+	return tunRoundResult{ProxyErr: proxyErr, DirectErr: directErr}
+}
 
 // defaultTunHealthCheck 在 TUN 启动后通过系统网络栈（不走本地 HTTP 代理端口）
 // 并行验证代理通路与国内直连通路，最多尝试 2 轮（给冷启动路由生效与首次 QUIC/TLS 握手留余量），
 // 防止路由回路、网卡冲突或高延迟误判导致整机断网。
 func defaultTunHealthCheck(routeMode string) error {
-	if tunSettleWait > 0 {
-		time.Sleep(tunSettleWait)
-	}
-	return runTunHealthCheckWithRetry(routeMode, 2, tunRetryPause, func(rm string) (error, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), tunRoundTimeout)
-		defer cancel()
-
-		var (
-			wg        sync.WaitGroup
-			proxyErr  error
-			directErr error
-		)
-
-		// 1) 验证 TUN 代理通路（海外目标）
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			proxyErr = probeSystemStack(ctx, []string{
-				"http://cp.cloudflare.com/generate_204",
-				"https://cp.cloudflare.com/generate_204",
-			})
-		}()
-
-		// 2) 智能分流模式下同时验证 direct 直连通路，防止 direct 拨号全部超时导致国内/本机服务断网
-		if rm == core.RouteModeRule {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				directErr = probeSystemStack(ctx, []string{
-					"http://connect.rom.miui.com/generate_204",
-					"http://www.baidu.com/",
-				})
-			}()
-		}
-
-		wg.Wait()
-		return proxyErr, directErr
-	})
+	_, _, err := defaultTunHealthCheckCtx(context.Background(), routeMode, nil)
+	return err
 }
 
-func runTunHealthCheckWithRetry(routeMode string, maxAttempts int, pause time.Duration, roundFn func(string) (proxyErr, directErr error)) error {
+func defaultTunHealthCheckCtx(ctx context.Context, routeMode string, hooks *tunProtoFallbackHooks) (protoSwitched bool, attemptedFallback bool, err error) {
+	if err := sleepWithContext(ctx, tunSettleWait); err != nil {
+		return false, false, err
+	}
+	return runTunHealthCheckWithRetryCtx(ctx, routeMode, 2, tunRetryPause, tunRoundCheckFn, hooks)
+}
+
+func formatTunProbeError(res tunRoundResult) error {
+	if res.DirectErr != nil && res.ProxyErr != nil {
+		return fmt.Errorf("直连与代理均不可达（direct=%v；proxy=%v）", res.DirectErr, res.ProxyErr)
+	}
+	if res.DirectErr != nil {
+		return fmt.Errorf("国内直连出站（direct）不可达：%v", res.DirectErr)
+	}
+	if res.ProxyErr != nil {
+		return fmt.Errorf("海外代理通路不可达：%v", res.ProxyErr)
+	}
+	return nil
+}
+
+func runTunHealthCheckWithRetryCtx(
+	ctx context.Context,
+	routeMode string,
+	maxAttempts int,
+	pause time.Duration,
+	roundFn func(context.Context, string) tunRoundResult,
+	hooks *tunProtoFallbackHooks,
+) (protoSwitched bool, attemptedFallback bool, err error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
-	var lastProxyErr, lastDirectErr error
+	var (
+		lastRes         tunRoundResult
+		switchedInRound bool
+		swFrom, swTo    string
+	)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lastProxyErr, lastDirectErr = roundFn(routeMode)
-		if lastProxyErr == nil && lastDirectErr == nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, attemptedFallback, ctx.Err()
+		}
+		lastRes = roundFn(ctx, routeMode)
+		if ctx != nil && ctx.Err() != nil {
+			return false, attemptedFallback, ctx.Err()
+		}
+		if lastRes.ProxyErr == nil && lastRes.DirectErr == nil {
+			if switchedInRound && hooks != nil && hooks.OnRecovered != nil {
+				committed := hooks.OnRecovered(swFrom, swTo)
+				return committed, attemptedFallback, nil
+			}
 			if attempt > 1 {
 				aiEvent("info", "tun_probe_recovered", map[string]any{"attempt": attempt, "routeMode": routeMode})
 			}
-			return nil
+			return false, attemptedFallback, nil
 		}
 		aiEvent("warn", "tun_probe_attempt_failed", map[string]any{
 			"attempt":   attempt,
 			"max":       maxAttempts,
 			"routeMode": routeMode,
-			"proxyErr":  errString(lastProxyErr),
-			"directErr": errString(lastDirectErr),
+			"proxyErr":  errString(lastRes.ProxyErr),
+			"directErr": errString(lastRes.DirectErr),
 		})
-		if attempt < maxAttempts && pause > 0 {
-			time.Sleep(pause)
+		if attempt < maxAttempts {
+			// 事务第一步：仅当直连健康（DirectErr==nil）且代理不通（ProxyErr!=nil）时，尝试热切备用协议再复测。
+			// 此阶段只切运行中 selector，绝不提前改写 currentNode 或落盘偏好；第 2 轮失败则不提交。
+			if lastRes.DirectErr == nil && lastRes.ProxyErr != nil && !attemptedFallback && hooks != nil && hooks.OnProxyOnlyFail != nil {
+				if ok, fromP, toP := hooks.OnProxyOnlyFail(); ok {
+					attemptedFallback = true
+					switchedInRound = true
+					swFrom, swTo = fromP, toP
+				}
+			}
+			wait := pause
+			if switchedInRound && tunProtoSwitchSettle > wait {
+				wait = tunProtoSwitchSettle
+			}
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return false, attemptedFallback, err
+			}
 		}
 	}
 
-	if lastDirectErr != nil && lastProxyErr != nil {
-		return fmt.Errorf("直连与代理均不可达（direct=%v；proxy=%v）", lastDirectErr, lastProxyErr)
-	}
-	if lastDirectErr != nil {
-		return fmt.Errorf("国内直连出站（direct）不可达：%v", lastDirectErr)
-	}
-	if lastProxyErr != nil {
-		return fmt.Errorf("海外代理通路不可达：%v", lastProxyErr)
-	}
-	return nil
+	return false, attemptedFallback, formatTunProbeError(lastRes)
 }
 
 func errString(err error) string {
@@ -318,28 +407,69 @@ func (a *App) rollbackTunState(reason string) {
 	aiEvent("warn", "tun_rollback", diag)
 }
 
-// runTunWatchdog 执行 TUN 自检，失败时自动停内核、持久化关闭 TUN 并回调重启普通模式。
-func (a *App) runTunWatchdog(routeMode string, check func(string) error, stopFn func(), restartNonTun func()) error {
-	if check == nil {
-		return nil
+func isDefaultTunHealthCheck(fn func(string) error) bool {
+	if fn == nil {
+		return false
 	}
-	if err := check(routeMode); err != nil {
-		proxyMu.Lock()
-		curProto := currentNode
-		proxyMu.Unlock()
-		hint := ""
-		if curProto == "hy2" && strings.Contains(err.Error(), "海外代理通路不可达") {
-			hint = "；提示：当前使用 Hysteria2（UDP），若网络对 UDP 限速或存在 Radmin/ZeroTier 等虚拟网卡，建议先切换为 VLESS-REALITY 再开启 TUN"
+	return reflect.ValueOf(fn).Pointer() == reflect.ValueOf(defaultTunHealthCheck).Pointer()
+}
+
+// runTunWatchdogWithHooks 执行支持退出取消与轮间协议热切事务的 TUN 自检：
+// - 若检测到应用退出取消（ctx.Err() != nil 或 quitting），直接停核释放锁，绝不篡改用户 TUN 设置或重启普通模式；
+// - 若轮间热切备用协议后第 2 轮通过，返回 protoSwitched=true 供上层跳过重复的启动后协议守卫；
+// - 若最终仍失败，自动回滚 TUN 设置、停核并回调重启普通模式。
+func (a *App) runTunWatchdogWithHooks(
+	ctx context.Context,
+	routeMode string,
+	check func(string) error,
+	hooks *tunProtoFallbackHooks,
+	stopFn func(),
+	restartNonTun func(),
+) (protoSwitched bool, err error) {
+	if check == nil {
+		return false, nil
+	}
+	var (
+		attemptedFallback bool
+		checkErr          error
+	)
+	if isDefaultTunHealthCheck(check) {
+		protoSwitched, attemptedFallback, checkErr = defaultTunHealthCheckCtx(ctx, routeMode, hooks)
+	} else {
+		if ctx != nil && ctx.Err() != nil {
+			checkErr = ctx.Err()
+		} else {
+			checkErr = check(routeMode)
 		}
-		msg := fmt.Sprintf("TUN 连通性自检未通过，已自动关闭并回滚到普通模式：%v%s", err, hint)
-		a.rollbackTunState(msg)
+	}
+	if checkErr == nil {
+		return protoSwitched, nil
+	}
+
+	// 应用退出期间立即终止看门狗并停核，防止拖死 8 秒 OnShutdown 看门狗留下孤儿进程
+	if errors.Is(checkErr, context.Canceled) || (ctx != nil && ctx.Err() != nil) || a.quitting.Load() {
 		if stopFn != nil {
 			stopFn()
 		}
-		if restartNonTun != nil {
-			restartNonTun()
-		}
-		return fmt.Errorf("%s", msg)
+		return false, errAppQuitting
 	}
-	return nil
+
+	proxyMu.Lock()
+	curProto := currentNode
+	proxyMu.Unlock()
+	hint := ""
+	if attemptedFallback {
+		hint = "；提示：已自动尝试切换备用协议仍不可达，若存在 Radmin/ZeroTier 等虚拟网卡冲突，建议先以普通模式使用"
+	} else if curProto == "hy2" && strings.Contains(checkErr.Error(), "海外代理通路不可达") {
+		hint = "；提示：当前使用 Hysteria2（UDP），若网络对 UDP 限速或存在 Radmin/ZeroTier 等虚拟网卡，建议先切换为 VLESS-REALITY 再开启 TUN"
+	}
+	msg := fmt.Sprintf("TUN 连通性自检未通过，已自动关闭并回滚到普通模式：%v%s", checkErr, hint)
+	a.rollbackTunState(msg)
+	if stopFn != nil {
+		stopFn()
+	}
+	if restartNonTun != nil {
+		restartNonTun()
+	}
+	return false, fmt.Errorf("%s", msg)
 }

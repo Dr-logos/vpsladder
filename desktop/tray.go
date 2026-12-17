@@ -344,6 +344,7 @@ func (a *App) trayQuitAsync() {
 		return
 	}
 	a.quitting.Store(true)
+	a.cancelLifecycle()
 	enteredCh, doneCh := beginTrayQuitWatchdog()
 
 	// 1. 先起独立计时看门狗，从点击退出的瞬间开始计时（不依赖 runtime.Quit 是否返回）

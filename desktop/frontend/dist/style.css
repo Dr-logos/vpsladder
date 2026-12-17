@@ -743,13 +743,23 @@ button.small { padding: 5px 11px; font-size: 12px; border-radius: 7px; }
 .conn-row .bytes { flex: 0 0 auto; color: #6b7688; }
 .conn-list .empty { font-size: 11px; margin: 2px 0; }
 /* 延迟常驻徽标 */
-.delay-badge { font-family: var(--mono); font-size: 10.5px; }
+.delay-badge { font-family: var(--mono); font-size: 10.5px; display: inline-flex; align-items: center; }
 .delay-badge:not(:empty) {
   padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--border-soft);
   background: var(--panel-2);
 }
+.delay-badge.stale {
+  opacity: .68;
+  border-style: dashed;
+}
+.delay-seg.ok { color: var(--ok); }
+.delay-seg.warn { color: var(--warn); }
+.delay-seg.bad { color: var(--err); }
+.delay-sep { color: #5f6b7d; }
+.delay-stale-tag { color: var(--muted); font-size: 9.5px; margin-left: 3px; }
+.node-lat.stale { opacity: .62; }
 /* 顶栏设置按钮 */
 .ghost.icon.top { width: 34px; height: 30px; padding: 0; flex: 0 0 auto; color: #c3cad6; }
 

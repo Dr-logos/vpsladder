@@ -19,13 +19,27 @@ import (
 	"vpsladder/internal/creds"
 )
 
+// proxyCoreHandle 抽象本地内核管理器最小生命周期，方便无锁启动、waitAPI 失败清理与退出取消的确定性单测。
+type proxyCoreHandle interface {
+	Ensure() (string, error)
+	RulePaths() (geosite, geoip string)
+	WriteConfig(body []byte) error
+	Start() error
+	Stop() error
+	Running() bool
+	Version() string
+	Uptime() time.Duration
+}
+
+var errAppQuitting = errors.New("程序正在退出，已取消代理启动")
+
 // ---- 本地代理运行时状态 ----
 var (
 	proxyOpMu     sync.Mutex // 串行化启停/切换/模式重启等长生命周期操作，防并发竞态（UX-09）；锁序：proxyOpMu -> protoSelectMu -> proxyMu -> settingsMu
 	protoSelectMu sync.Mutex // R5：串行化 clash_api Select 与协议状态/偏好落盘，杜绝手动切换与自动回退竞态
 	proxyMu       sync.Mutex
-	coreMgr      *core.Manager
-	apiCli       *clash.Client
+	coreMgr       proxyCoreHandle
+	apiCli        *clash.Client
 	proxyProfile string
 	lastProfile  string
 	proxyErr     string
@@ -85,6 +99,16 @@ var (
 	proxyWriteRegFn    = writeProxyRegistry
 	relaunchElevatedFn = relaunchElevated
 	isAdminFn          = isAdmin
+	proxyNewCoreMgrFn  = func() (proxyCoreHandle, error) { return core.New("") }
+	proxyAPICurrentFn  = func(cli *clash.Client, group string) (string, error) {
+		if cli == nil {
+			return "", fmt.Errorf("clash_api 未就绪")
+		}
+		return cli.Current(group)
+	}
+	proxyWaitAPITimeout      = 6 * time.Second
+	proxyWaitAPIPollInterval = 150 * time.Millisecond
+	proxyStartSettleWait     = 700 * time.Millisecond
 
 	// P2 启动后单次协议探活与自动回退钩子（测试可替换）
 	postStartGuardWait = 600 * time.Millisecond
@@ -204,9 +228,29 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 		if st != nil {
 			wantNode = st.Node
 		}
-		if err := a.runTunWatchdog(
+		proxyMu.Lock()
+		sessProf := proxyProfile
+		sessInitNode := currentNode
+		sessGen := protoSwitchGen
+		sessCli := apiCli
+		sessNodes := append([]string(nil), activeNodes...)
+		proxyMu.Unlock()
+		if sessProf == "" && st != nil {
+			sessProf = st.Profile
+		}
+		if sessInitNode == "" {
+			sessInitNode = wantNode
+		}
+		if len(sessNodes) == 0 && st != nil {
+			sessNodes = append([]string(nil), st.Nodes...)
+		}
+		hooks := a.buildTunProtoFallbackHooks(sessProf, sessInitNode, sessGen, sessCli, sessNodes)
+
+		protoSwitched, err := a.runTunWatchdogWithHooks(
+			a.lifecycleContext(),
 			routeMode,
 			tunHealthCheck,
+			hooks,
 			func() { _, _ = proxyStopCoreFn(a) },
 			func() {
 				if wantNode != "" {
@@ -216,7 +260,11 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 				}
 				_, _, _, _ = proxyStartCoreFn(a, name, false)
 			},
-		); err != nil {
+		)
+		if err != nil {
+			if errors.Is(err, errAppQuitting) || a.quitting.Load() {
+				return nil, errAppQuitting
+			}
 			// F1 / R1 / R6：检查回退重启后实际是否已在普通模式下正常运行，统一消费系统代理恢复标记并启动单次协议探活守护
 			cur := proxySnapshotFn(a)
 			if cur != nil && cur.Running && cur.Profile != "" {
@@ -246,8 +294,11 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 		if cur != nil && cur.Profile != "" {
 			a.saveLastProfile(cur.Profile)
 		}
-		aiEvent("info", "proxy_started", map[string]any{"profile": cur.Profile, "protocol": cur.Node, "tun": true, "routeMode": routeMode})
-		a.launchPostStartProtocolGuard()
+		aiEvent("info", "proxy_started", map[string]any{"profile": cur.Profile, "protocol": cur.Node, "tun": true, "routeMode": routeMode, "protoSwitchedInTun": protoSwitched})
+		// 若 TUN 自检期间已完成一次协议自动切换并保留 TUN，本次启动不再重复起后置守卫，确保单次启动最多自动回退一次
+		if !protoSwitched {
+			a.launchPostStartProtocolGuard()
+		}
 		return cur, nil
 	}
 	// F4：按实际运行的 st.Profile 记录 lastProfile，避免核心已运行其它节点时错写请求参数 name
@@ -277,6 +328,82 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "protocol": actualProto, "tun": false, "routeMode": routeMode})
 	a.launchPostStartProtocolGuard()
 	return cur, nil
+}
+
+// buildTunProtoFallbackHooks 构造 TUN 自检轮间协议切换事务钩子：
+// - 第 1 轮直连正常仅代理超时时，校验仍处于本次启动会话且用户未手动切走后，仅热切 clash_api selector；
+// - 仅在第 2 轮复测通过后，才再次校验会话代次并提交 currentNode、protoSwitchGen、autoNotice 与持久化偏好；
+// - 第 2 轮失败则不提交，原偏好保持不变，避免把同样不通的协议写入配置。
+func (a *App) buildTunProtoFallbackHooks(prof, initNode string, gen uint64, cli *clash.Client, nodes []string) *tunProtoFallbackHooks {
+	if prof == "" || initNode == "" || cli == nil || len(nodes) < 2 {
+		return nil
+	}
+	other := ""
+	for _, n := range nodes {
+		if n != initNode {
+			other = n
+			break
+		}
+	}
+	if other == "" {
+		return nil
+	}
+	isSameSession := func() bool {
+		proxyMu.Lock()
+		defer proxyMu.Unlock()
+		return proxyProfile == prof && currentNode == initNode && apiCli == cli && protoSwitchGen == gen
+	}
+	return &tunProtoFallbackHooks{
+		OnProxyOnlyFail: func() (bool, string, string) {
+			protoSelectMu.Lock()
+			if !isSameSession() {
+				protoSelectMu.Unlock()
+				return false, "", ""
+			}
+			selErr := postStartSelectFn(cli, "proxy", other)
+			protoSelectMu.Unlock()
+			if selErr != nil {
+				aiEvent("warn", "tun_proto_switch_failed", map[string]any{
+					"profile": prof,
+					"from":    initNode,
+					"to":      other,
+					"error":   selErr.Error(),
+				})
+				return false, "", ""
+			}
+			return true, initNode, other
+		},
+		OnRecovered: func(fromP, toP string) bool {
+			protoSelectMu.Lock()
+			if !isSameSession() {
+				protoSelectMu.Unlock()
+				return false
+			}
+			notice := fmt.Sprintf("TUN 启动时 %s 不可达，已自动切换至 %s 并保持 TUN 运行", protoDisplayName(fromP), protoDisplayName(toP))
+			committed := false
+			proxyMu.Lock()
+			if proxyProfile == prof && currentNode == initNode && apiCli == cli && protoSwitchGen == gen {
+				currentNode = toP
+				protoSwitchGen++
+				autoNotice = notice
+				autoNoticeSeq++
+				committed = true
+			}
+			proxyMu.Unlock()
+			if committed {
+				_ = a.saveProfileProtocol(prof, toP)
+			}
+			protoSelectMu.Unlock()
+			if committed {
+				aiEvent("warn", "tun_proto_autofallback", map[string]any{
+					"profile": prof,
+					"from":    fromP,
+					"to":      toP,
+				})
+			}
+			return committed
+		},
+	}
 }
 
 // launchPostStartProtocolGuard 在代理稳定启动后异步执行一次轻量协议探活：
@@ -513,6 +640,9 @@ func (a *App) restartActiveProfileAfterMutation(name string) error {
 }
 
 func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+	if a.quitting.Load() {
+		return nil, false, "", errAppQuitting
+	}
 	svc, err := a.ensure()
 	if err != nil {
 		return nil, false, "", err
@@ -522,34 +652,45 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		return nil, false, "", err
 	}
 
+	// 1. 短锁校验：若内核已在运行直接返回快照，同时读取待继承的偏好协议（如 SetTunMode/SetRouteMode 重启前写入）
 	proxyMu.Lock()
-	defer proxyMu.Unlock()
-
 	if coreMgr != nil && coreMgr.Running() {
-		return snapshotLocked(), false, activeRouteMode, nil
+		st := snapshotLocked()
+		rm := activeRouteMode
+		proxyMu.Unlock()
+		return st, false, rm, nil
+	}
+	savedCurr := currentNode
+	proxyMu.Unlock()
+
+	lifeCtx := a.lifecycleContext()
+	if lifeCtx.Err() != nil || a.quitting.Load() {
+		return nil, false, "", errAppQuitting
 	}
 
-	// 每次启动优先从默认端口（2080 / 9090）重新分配，端口释放后自动恢复（UX-12）
-	mixedPort, apiPort = allocateProxyPorts(portAllocator)
+	// 2. 无锁准备与拉起：全程使用局部变量，不阻塞 ProxyStatusNow，且在 API 就绪前绝不对外暴露半启动状态或新端口
+	mPort, aPort := allocateProxyPorts(portAllocator)
 
-	mgr, err := core.New("")
+	mgr, err := proxyNewCoreMgrFn()
 	if err != nil {
 		return nil, false, "", err
 	}
 	if _, err := mgr.Ensure(); err != nil {
+		proxyMu.Lock()
 		proxyErr = err.Error()
+		proxyMu.Unlock()
 		return nil, false, "", err
 	}
 	gsPath, giPath := mgr.RulePaths()
 	set := a.readSettings()
 	routeMode := core.NormalizeRouteMode(set.RouteMode)
-	enableTun := allowTun && set.TunMode && isAdmin()
+	enableTun := allowTun && set.TunMode && isAdminFn()
 
 	apiSecret, err := creds.Password(24)
 	if err != nil {
 		return nil, false, "", fmt.Errorf("生成本地 API 鉴权令牌失败：%w", err)
 	}
-	preferNode := currentNode
+	preferNode := savedCurr
 	if !validProtocol(preferNode) || !planSupportsProtocol(p.Plan, preferNode) {
 		preferNode = preferredProtocolForPlan(p.Plan, p.Connection.Name, set.Protocols, set.LastProtocol)
 	}
@@ -559,8 +700,8 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		excludeHostIPs = collectProfileIPs(p, lookupHostIPs)
 	}
 	cfg, err := core.BuildConfig(p.Plan, core.Options{
-		MixedPort:      mixedPort,
-		APIPort:        apiPort,
+		MixedPort:      mPort,
+		APIPort:        aPort,
 		APISecret:      apiSecret,
 		Default:        preferNode,
 		RouteMode:      routeMode,
@@ -575,57 +716,101 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 	if err := mgr.WriteConfig(cfg); err != nil {
 		return nil, false, "", err
 	}
+	if lifeCtx.Err() != nil || a.quitting.Load() {
+		return nil, false, "", errAppQuitting
+	}
 	if err := mgr.Start(); err != nil {
+		proxyMu.Lock()
 		proxyErr = err.Error()
+		proxyMu.Unlock()
 		return nil, false, "", err
 	}
 
-	cli := clash.NewWithSecret(apiPort, apiSecret)
+	cli := clash.NewWithSecret(aPort, apiSecret)
+
+	// clash_api 起来要几百毫秒，等它就绪再提交运行态；若超时或进程提前退出则立即停掉内核并向上报错，绝不吞错。
+	if err := waitAPIWithCtx(lifeCtx, mgr, cli, aPort, proxyWaitAPITimeout); err != nil {
+		_ = mgr.Stop()
+		if errors.Is(err, context.Canceled) || a.quitting.Load() {
+			return nil, false, "", errAppQuitting
+		}
+		proxyMu.Lock()
+		proxyErr = err.Error()
+		proxyMu.Unlock()
+		return nil, false, "", err
+	}
+	resolvedNode := preferNode
+	if node, err := proxyAPICurrentFn(cli, "proxy"); err == nil && node != "" {
+		resolvedNode = node
+	}
+
+	var nodes []string
+	if p.Plan.UseHy2 {
+		nodes = append(nodes, "hy2")
+	}
+	if p.Plan.UseReality {
+		nodes = append(nodes, "reality")
+	}
+
+	var tunDiag map[string]any
+	if enableTun {
+		tunDiag = collectTunNetworkDiag()
+		tunDiag["profile"] = p.Connection.Name
+		tunDiag["protocol"] = resolvedNode
+		tunDiag["routeMode"] = routeMode
+		tunDiag["ipv4Only"] = !p.Plan.ListenIPv6
+		tunDiag["excludeIPs"] = len(excludeHostIPs)
+	}
+
+	if proxyStartSettleWait > 0 {
+		select {
+		case <-lifeCtx.Done():
+			_ = mgr.Stop()
+			return nil, false, "", errAppQuitting
+		case <-time.After(proxyStartSettleWait):
+		}
+	}
+	if lifeCtx.Err() != nil || a.quitting.Load() {
+		_ = mgr.Stop()
+		return nil, false, "", errAppQuitting
+	}
+
+	// 3. 单一原子提交点：短锁一次性发布端口、内核、API 与运行态，杜绝 SwitchProxyNode / SetSystemProxy 看到半启动状态
+	ctx, cancel := context.WithCancel(context.Background())
+	proxyMu.Lock()
+	if a.quitting.Load() {
+		proxyMu.Unlock()
+		cancel()
+		_ = mgr.Stop()
+		return nil, false, "", errAppQuitting
+	}
+	mixedPort = mPort
+	apiPort = aPort
 	coreMgr = mgr
 	apiCli = cli
 	activeRouteMode = routeMode
 	activeTunMode = enableTun
-
-	// clash_api 起来要几百毫秒，等它就绪再读当前节点
-	if err := waitAPI(cli, 6*time.Second); err != nil {
-		proxyErr = err.Error()
-	}
-	if node, err := cli.Current("proxy"); err == nil {
-		currentNode = node
-	}
+	currentNode = resolvedNode
 	proxyProfile = p.Connection.Name
-	activeNodes = nil
-	if p.Plan.UseHy2 {
-		activeNodes = append(activeNodes, "hy2")
-	}
-	if p.Plan.UseReality {
-		activeNodes = append(activeNodes, "reality")
-	}
+	activeNodes = nodes
 	proxyErr = ""
 	autoNotice = ""
 	protoSwitchGen++
 	curUp, curDown, connCount = 0, 0, 0
 	connList = nil
 	downSamples = nil
-
-	ctx, cancel := context.WithCancel(context.Background())
 	stopTraffic = cancel
 	trafficCtx = ctx
+	snap := snapshotLocked()
+	proxyMu.Unlock()
+
 	go runTrafficLoop(ctx, cli)
 	go runConnLoop(ctx, cli)
-
-	if enableTun {
-		diag := collectTunNetworkDiag()
-		diag["profile"] = p.Connection.Name
-		diag["protocol"] = currentNode
-		diag["routeMode"] = routeMode
-		diag["ipv4Only"] = !p.Plan.ListenIPv6
-		diag["excludeIPs"] = len(excludeHostIPs)
-		aiEvent("info", "tun_start_diag", diag)
+	if enableTun && tunDiag != nil {
+		aiEvent("info", "tun_start_diag", tunDiag)
 	}
 
-	time.Sleep(700 * time.Millisecond)
-	return snapshotLocked(), enableTun, routeMode, nil
+	return snap, enableTun, routeMode, nil
 }
 
 // StopProxy 停止本地代理内核并彻底清理运行时状态（UX-11）。
@@ -744,16 +929,44 @@ func fmtDur(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-// waitAPI 轮询 clash_api 直到可用。
-func waitAPI(cli *clash.Client, timeout time.Duration) error {
+// waitAPIWithCtx 轮询 clash_api 直到可用；支持随应用退出取消并在内核提前退出时快速失败。
+func waitAPIWithCtx(ctx context.Context, mgr proxyCoreHandle, cli *clash.Client, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := cli.Current("proxy"); err == nil {
+	poll := proxyWaitAPIPollInterval
+	if poll <= 0 {
+		poll = 20 * time.Millisecond
+	}
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if mgr != nil && !mgr.Running() {
+			return fmt.Errorf("本地代理内核提前退出，clash_api 未就绪（端口 %d）", port)
+		}
+		if _, err := proxyAPICurrentFn(cli, "proxy"); err == nil {
 			return nil
 		}
-		time.Sleep(150 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		wait := poll
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		} else {
+			time.Sleep(wait)
+		}
 	}
-	return fmt.Errorf("clash_api 未就绪（端口 %d）", apiPort)
+	return fmt.Errorf("clash_api 未就绪（端口 %d）", port)
 }
 
 func runTrafficLoop(ctx context.Context, cli *clash.Client) {
@@ -1330,6 +1543,7 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 
 	releaseSingleInstance()
 	a.quitting.Store(true)
+	a.cancelLifecycle()
 	if ctx := a.getContext(); ctx != nil {
 		runtime.Quit(ctx)
 	}

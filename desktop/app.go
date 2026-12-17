@@ -29,12 +29,44 @@ import (
 
 // App 是暴露给前端的门面。
 type App struct {
-	ctxMu    sync.RWMutex
-	ctx      context.Context
-	svcMu    sync.Mutex
-	svc      *service.Service
-	cfg      Config
-	quitting atomic.Bool
+	ctxMu           sync.RWMutex
+	ctx             context.Context
+	svcMu           sync.Mutex
+	svc             *service.Service
+	lifeMu          sync.Mutex
+	lifeCtx         context.Context
+	lifeCancel      context.CancelFunc
+	selfCheckMu     sync.Mutex
+	selfCheckCancel context.CancelFunc
+	selfCheckGen    uint64
+	cfg             Config
+	quitting        atomic.Bool
+}
+
+// lifecycleContext 返回随应用退出立即取消的根上下文，供启动等待、TUN 自检与本机自检统一响应退出。
+func (a *App) lifecycleContext() context.Context {
+	a.lifeMu.Lock()
+	defer a.lifeMu.Unlock()
+	if a.lifeCtx == nil {
+		a.lifeCtx, a.lifeCancel = context.WithCancel(context.Background())
+		if a.quitting.Load() {
+			a.lifeCancel()
+		}
+	}
+	return a.lifeCtx
+}
+
+// cancelLifecycle 立即取消一切在途启动等待、TUN 看门狗探测与自检请求，防止退出时阻塞超过 8 秒看门狗宽限期。
+func (a *App) cancelLifecycle() {
+	a.lifeMu.Lock()
+	if a.lifeCtx == nil {
+		a.lifeCtx, a.lifeCancel = context.WithCancel(context.Background())
+	}
+	cancel := a.lifeCancel
+	a.lifeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (a *App) setContext(ctx context.Context) {
@@ -108,10 +140,12 @@ func (a *App) startup(ctx context.Context) {
 // beforeClose 按设置处理关闭：默认收进托盘，也可直接退出。
 func (a *App) beforeClose(ctx context.Context) bool {
 	if a.quitting.Load() {
+		a.cancelLifecycle()
 		return false
 	}
 	if a.readSettings().CloseAction == closeQuit {
 		a.quitting.Store(true)
+		a.cancelLifecycle()
 		return false // 放行关闭，shutdown 会停掉内核
 	}
 	runtime.WindowHide(ctx)
@@ -123,6 +157,8 @@ func (a *App) shutdown(_ context.Context) {
 	// I3：通知退出看门狗已正常进入 OnShutdown，并在清理完成后彻底取消兜底强退计时器
 	notifyTrayShutdownEntered()
 	defer notifyTrayShutdownCompleted()
+	a.quitting.Store(true)
+	a.cancelLifecycle()
 	// 仅在系统代理确实由本程序接管时才还原，避免误关用户正在使用的其他代理软件
 	core.StopActiveProbe()
 	a.restoreSystemProxyIfOwned()
@@ -841,13 +877,34 @@ func summarizeSelfCheck(ports []PortCheck, anyListen bool, expectProfile string)
 	return "没有检测到本地代理端口：客户端没启动，或端口不在常见列表里", "bad"
 }
 
+var selfCheckProbeFn = probeLocalProxyCtx
+
 // SelfCheck 探测本机常见代理端口：是否在监听、出口 IP、能否打开 Google。
+// 每次调用会自动取消上一轮仍在等待的过期探测，避免切协议或反复刷新时旧阻塞请求堆积。
 func (a *App) SelfCheck() (*SelfCheckResult, error) {
 	svc, err := a.ensure()
 	if err != nil {
 		return nil, err
 	}
 	profs, _ := svc.List()
+
+	ctx, cancel := context.WithTimeout(a.lifecycleContext(), 18*time.Second)
+	a.selfCheckMu.Lock()
+	if a.selfCheckCancel != nil {
+		a.selfCheckCancel()
+	}
+	a.selfCheckGen++
+	myGen := a.selfCheckGen
+	a.selfCheckCancel = cancel
+	a.selfCheckMu.Unlock()
+	defer func() {
+		cancel()
+		a.selfCheckMu.Lock()
+		if a.selfCheckGen == myGen {
+			a.selfCheckCancel = nil
+		}
+		a.selfCheckMu.Unlock()
+	}()
 
 	proxyMu.Lock()
 	curPort := mixedPort
@@ -868,11 +925,15 @@ func (a *App) SelfCheck() (*SelfCheckResult, error) {
 		wg.Add(1)
 		go func(idx, port int) {
 			defer wg.Done()
-			pc := probeLocalProxy(port)
+			pc := selfCheckProbeFn(ctx, port)
 			out[idx] = classifyPortCheck(pc, activePort, expectProfile, expectIPs, otherProfiles)
 		}(i, p)
 	}
 	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	anyListen := false
 	for _, pc := range out {
@@ -907,10 +968,14 @@ func selfCheckPorts(activeMixed int) []int {
 	return append([]int{activeMixed}, ports...)
 }
 
-func probeLocalProxy(port int) PortCheck {
+func probeLocalProxyCtx(ctx context.Context, port int) PortCheck {
 	pc := PortCheck{Port: port}
+	if ctx.Err() != nil {
+		return pc
+	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	conn, err := net.DialTimeout("tcp", addr, 600*time.Millisecond)
+	dialer := &net.Dialer{Timeout: 600 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return pc
 	}
@@ -926,7 +991,12 @@ func probeLocalProxy(port int) PortCheck {
 	defer tr.CloseIdleConnections()
 	cli := &http.Client{Timeout: 9 * time.Second, Transport: tr}
 
-	resp, err := cli.Get("https://www.cloudflare.com/cdn-cgi/trace")
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		pc.Verdict = "端口在听，但代理不通"
+		return pc
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		pc.Verdict = "端口在听，但代理不通"
 		return pc
@@ -945,12 +1015,20 @@ func probeLocalProxy(port int) PortCheck {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return pc
+	}
 	gtr := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSHandshakeTimeout: 5 * time.Second}
 	defer gtr.CloseIdleConnections()
 	gcli := &http.Client{Timeout: 7 * time.Second, Transport: gtr}
-	if gr, err := gcli.Get("https://www.google.com/generate_204"); err == nil {
-		pc.Google = fmt.Sprintf("%d", gr.StatusCode)
-		_ = gr.Body.Close()
+	greq, gerr := http.NewRequestWithContext(ctx, "GET", "https://www.google.com/generate_204", nil)
+	if gerr == nil {
+		if gr, err := gcli.Do(greq); err == nil {
+			pc.Google = fmt.Sprintf("%d", gr.StatusCode)
+			_ = gr.Body.Close()
+		} else {
+			pc.Google = "失败"
+		}
 	} else {
 		pc.Google = "失败"
 	}

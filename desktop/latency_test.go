@@ -64,11 +64,21 @@ func resetProxyTestState(t *testing.T) {
 	origWriteReg := proxyWriteRegFn
 	origRelaunch := relaunchElevatedFn
 	origTunCheck := tunHealthCheck
+	origTunRound := tunRoundCheckFn
+	origTunSettle := tunSettleWait
+	origTunPause := tunRetryPause
+	origTunProtoSettle := tunProtoSwitchSettle
 	origTunState := latencyTunStateFn
 	origLatRunner := latencyRunner
 	origPSWait := postStartGuardWait
 	origPSDelay := postStartDelayFn
 	origPSSelect := postStartSelectFn
+	origNewCoreMgr := proxyNewCoreMgrFn
+	origAPICurrent := proxyAPICurrentFn
+	origWaitAPITimeout := proxyWaitAPITimeout
+	origWaitAPIPoll := proxyWaitAPIPollInterval
+	origStartSettle := proxyStartSettleWait
+	origSelfCheckProbe := selfCheckProbeFn
 
 	proxyMu.Lock()
 	origCoreMgr := coreMgr
@@ -108,11 +118,21 @@ func resetProxyTestState(t *testing.T) {
 		proxyWriteRegFn = origWriteReg
 		relaunchElevatedFn = origRelaunch
 		tunHealthCheck = origTunCheck
+		tunRoundCheckFn = origTunRound
+		tunSettleWait = origTunSettle
+		tunRetryPause = origTunPause
+		tunProtoSwitchSettle = origTunProtoSettle
 		latencyTunStateFn = origTunState
 		latencyRunner = origLatRunner
 		postStartGuardWait = origPSWait
 		postStartDelayFn = origPSDelay
 		postStartSelectFn = origPSSelect
+		proxyNewCoreMgrFn = origNewCoreMgr
+		proxyAPICurrentFn = origAPICurrent
+		proxyWaitAPITimeout = origWaitAPITimeout
+		proxyWaitAPIPollInterval = origWaitAPIPoll
+		proxyStartSettleWait = origStartSettle
+		selfCheckProbeFn = origSelfCheckProbe
 		latencyProbeBusy.Store(false)
 
 		proxyMu.Lock()

@@ -27,21 +27,99 @@
   };
   if (!el.toggle) return;
 
+  const latencyUI = window.vpsladderLatencyUI || null;
+
   let profileName = '';
   let running = false;
   let busy = false;
   let samples = [];
-  let delayText = '';
-  let delayProfile = '';
-  let delayOk = true;
+  let delayState = null; // { profile, segments, emptyText, accessibleText, stale, testedAt }
   let probingSingle = false;
   let switchingNode = false;
   let lastRenderedProfile = '';
   let lastRenderedNode = '';
+  let lastPollRunning = false;
+  let lastPollProfile = '';
+  let lastPollNode = '';
+  let selfCheckTimer = 0;
   let lastAutoNoticeSeq = 0;
   let stickyMsg = '';
   let stickyColor = '';
   let stickyUntil = 0;
+
+  function scheduleSelfCheck(delayMs) {
+    if (!window.vpsladderSelfCheck) return;
+    if (selfCheckTimer) {
+      clearTimeout(selfCheckTimer);
+      selfCheckTimer = 0;
+    }
+    selfCheckTimer = setTimeout(() => {
+      selfCheckTimer = 0;
+      if (window.vpsladderSelfCheck) window.vpsladderSelfCheck();
+    }, delayMs == null ? 600 : delayMs);
+  }
+
+  function renderDelayBadge() {
+    if (!el.delayLabel) return;
+    el.delayLabel.textContent = '';
+    el.delayLabel.style.color = '';
+    if (!delayState || (profileName && delayState.profile !== profileName)) {
+      el.delayLabel.classList.remove('stale');
+      el.delayLabel.removeAttribute('title');
+      el.delayLabel.removeAttribute('aria-label');
+      return;
+    }
+    const segs = Array.isArray(delayState.segments) ? delayState.segments : [];
+    const stale = !!delayState.stale;
+    el.delayLabel.classList.toggle('stale', stale);
+    if (segs.length) {
+      segs.forEach((seg, idx) => {
+        if (idx > 0) {
+          const sep = document.createElement('span');
+          sep.className = 'delay-sep';
+          sep.textContent = ' · ';
+          el.delayLabel.appendChild(sep);
+        }
+        const span = document.createElement('span');
+        span.className = 'delay-seg ' + (seg.tier || 'bad');
+        span.textContent = seg.text;
+        el.delayLabel.appendChild(span);
+      });
+      if (stale) {
+        const tag = document.createElement('span');
+        tag.className = 'delay-stale-tag';
+        tag.textContent = '（旧）';
+        el.delayLabel.appendChild(tag);
+      }
+    } else if (delayState.emptyText) {
+      const span = document.createElement('span');
+      span.className = 'delay-seg bad';
+      span.textContent = delayState.emptyText;
+      el.delayLabel.appendChild(span);
+    } else {
+      el.delayLabel.classList.remove('stale');
+      el.delayLabel.removeAttribute('title');
+      el.delayLabel.removeAttribute('aria-label');
+      return;
+    }
+    const baseLabel = delayState.accessibleText || delayState.emptyText || '';
+    const timeSuffix = delayState.testedAt ? ` · 测速 ${delayState.testedAt}` : '';
+    const staleHint = stale ? '（协议已切换，点击「测延迟」刷新）' : '';
+    const fullTitle = baseLabel + timeSuffix + staleHint;
+    el.delayLabel.title = fullTitle;
+    el.delayLabel.setAttribute('aria-label', fullTitle);
+  }
+
+  function markCurrentDelayStale(targetProfile) {
+    if (!targetProfile) return;
+    if (delayState && delayState.profile === targetProfile && ((delayState.segments && delayState.segments.length) || delayState.emptyText)) {
+      delayState.stale = true;
+      renderDelayBadge();
+    }
+    if (window.vpsladderMarkLatencyStale) {
+      window.vpsladderMarkLatencyStale(targetProfile);
+    }
+  }
 
   function protoName(p) {
     if (p === 'reality') return 'VLESS-REALITY';
@@ -139,9 +217,23 @@
     } else if (!profileName && st.lastProfile) {
       profileName = st.lastProfile;
     }
-    if (delayProfile && profileName && delayProfile !== profileName) {
-      delayText = '';
-      delayProfile = '';
+    const activeRunNode = running ? (st.node || '') : '';
+    const protoChangedInRun = latencyUI
+      ? latencyUI.shouldTriggerProtocolRefresh(
+          { running: lastPollRunning, profile: lastPollProfile, node: lastPollNode },
+          { running, profile: profileName, node: activeRunNode }
+        )
+      : (lastPollRunning && running && lastPollProfile && lastPollProfile === profileName && lastPollNode && activeRunNode && lastPollNode !== activeRunNode);
+    lastPollRunning = running;
+    lastPollProfile = profileName;
+    lastPollNode = activeRunNode;
+
+    if (delayState && profileName && delayState.profile !== profileName) {
+      delayState = null;
+    }
+    if (protoChangedInRun) {
+      markCurrentDelayStale(profileName);
+      scheduleSelfCheck(600);
     }
     if (el.delayBtn && !probingSingle) {
       el.delayBtn.disabled = !profileName;
@@ -260,11 +352,8 @@
         : `浏览器/工具填 127.0.0.1:${st.mixedPort} 即可走这个节点`;
     }
 
-    // 延迟结果常驻显示，不随每秒刷新消失
-    if (el.delayLabel) {
-      el.delayLabel.textContent = delayText;
-      el.delayLabel.style.color = delayText ? (delayOk ? 'var(--ok)' : 'var(--err)') : '';
-    }
+    // 延迟结果按分协议独立着色常驻显示，不随每秒刷新被纯文本覆写
+    renderDelayBadge();
   }
 
   async function refresh() {
@@ -292,7 +381,7 @@
       busy = false;
       el.toggle.disabled = false;
       refresh();
-      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 1100);
+      scheduleSelfCheck(1100);
     }
   }
 
@@ -310,8 +399,13 @@
       if (running) {
         const st = await a.SwitchProxyNode(want);
         lastRenderedNode = (st && st.node) || want;
+        lastPollRunning = true;
+        lastPollProfile = profileName;
+        lastPollNode = lastRenderedNode;
         showStickyMsg(`已热切换至 ${protoName(lastRenderedNode)}（无需断开）`, 'var(--ok)', 4000);
+        markCurrentDelayStale(profileName);
         render(st);
+        scheduleSelfCheck(600);
       } else if (a.SetProfileProtocol) {
         const st = await a.SetProfileProtocol(profileName, want);
         lastRenderedNode = want;
@@ -360,33 +454,46 @@
     try {
       if (a.ProbeProfileLatencies) {
         const res = await a.ProbeProfileLatencies(target);
-        if (window.vpsladderApplyLatencies) window.vpsladderApplyLatencies(res);
-        const vals = (res && Array.isArray(res.values)) ? res.values.filter((v) => v && v.profile === target) : [];
-        const parts = [];
-        let anyOK = false;
-        vals.forEach((v) => {
-          if (v.protocol !== 'hy2' && v.protocol !== 'reality') return;
-          const label = v.protocol === 'hy2' ? 'HY2' : 'R';
-          if (v.ok && v.delayMs > 0) {
-            parts.push(`${label} ${v.delayMs}ms`);
-            anyOK = true;
-          } else {
-            parts.push(`${label} 超时`);
-          }
-        });
-        delayProfile = target;
-        if (parts.length) {
-          delayText = parts.join(' · ');
-          delayOk = anyOK;
-        } else {
-          delayText = '无可用协议';
-          delayOk = false;
-        }
+        if (window.vpsladderApplyLatencies) window.vpsladderApplyLatencies(res, 'single');
+        const built = latencyUI
+          ? latencyUI.buildDelaySegments(res && res.values, target)
+          : (() => {
+              const vals = (res && Array.isArray(res.values)) ? res.values.filter((v) => v && v.profile === target) : [];
+              const segs = [];
+              vals.forEach((v) => {
+                if (v.protocol !== 'hy2' && v.protocol !== 'reality') return;
+                const ok = !!(v.ok && v.delayMs > 0);
+                const label = v.protocol === 'hy2' ? 'HY2' : 'R';
+                const tier = !ok ? 'bad' : (v.delayMs < 320 ? 'ok' : (v.delayMs < 700 ? 'warn' : 'bad'));
+                segs.push({ protocol: v.protocol, label, text: ok ? `${label} ${v.delayMs}ms` : `${label} 超时`, tier, ok, delayMs: ok ? v.delayMs : -1 });
+              });
+              return segs.length
+                ? { segments: segs, accessibleText: segs.map((s) => s.text).join(' · '), emptyText: '' }
+                : { segments: [], accessibleText: '无可用协议', emptyText: '无可用协议' };
+            })();
+        delayState = {
+          profile: target,
+          segments: built.segments,
+          emptyText: built.emptyText,
+          accessibleText: built.accessibleText,
+          stale: false,
+          testedAt: (res && res.testedAt) || '',
+        };
+        renderDelayBadge();
       } else if (running && a.ProbeDelay) {
         const ms = await a.ProbeDelay(el.nodeSel.value);
-        delayProfile = target;
-        delayText = `${el.nodeSel.value} ${ms} ms`;
-        delayOk = true;
+        const built = latencyUI
+          ? latencyUI.buildLegacyDelaySegment(el.nodeSel.value, ms)
+          : { segments: [{ protocol: el.nodeSel.value, label: el.nodeSel.value, text: `${el.nodeSel.value} ${ms} ms`, tier: ms < 320 ? 'ok' : (ms < 700 ? 'warn' : 'bad'), ok: ms > 0, delayMs: ms }], accessibleText: `${el.nodeSel.value} ${ms} ms`, emptyText: '' };
+        delayState = {
+          profile: target,
+          segments: built.segments,
+          emptyText: built.emptyText,
+          accessibleText: built.accessibleText,
+          stale: false,
+          testedAt: '',
+        };
+        renderDelayBadge();
       } else {
         throw new Error('测速接口未就绪');
       }
@@ -509,6 +616,22 @@
   };
   window.vpsladderProxyRefresh = refresh;
   window.vpsladderProxyNotice = showStickyMsg;
+  window.vpsladderSyncDelayFromPayload = (res) => {
+    if (!profileName || !res || !Array.isArray(res.values)) return;
+    const hasTarget = res.values.some((v) => v && v.profile === profileName);
+    if (!hasTarget) return;
+    const built = latencyUI ? latencyUI.buildDelaySegments(res.values, profileName) : null;
+    if (!built) return;
+    delayState = {
+      profile: profileName,
+      segments: built.segments,
+      emptyText: built.emptyText,
+      accessibleText: built.accessibleText,
+      stale: false,
+      testedAt: res.testedAt || '',
+    };
+    renderDelayBadge();
+  };
 
   // 从节点列表点击节点：未运行时直接启动；运行中且为不同节点时平滑切换（UX-09）
   window.vpsladderStartProxy = async (name) => {
@@ -544,7 +667,7 @@
       busy = false;
       el.toggle.disabled = false;
       refresh();
-      if (window.vpsladderSelfCheck) setTimeout(window.vpsladderSelfCheck, 1100);
+      scheduleSelfCheck(1100);
     }
   };
 

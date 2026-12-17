@@ -141,22 +141,22 @@ func TestSetTunModePreservesSelectedProtocolAcrossRestart(t *testing.T) {
 // 首轮因冷启动/握手慢超时时，第 2 轮通过即放行不误回滚；两轮均失败才回滚。
 func TestRunTunHealthCheckWithRetryRecoversOnSecondAttempt(t *testing.T) {
 	attempts := 0
-	err := runTunHealthCheckWithRetry(core.RouteModeRule, 2, 5*time.Millisecond, func(_ string) (error, error) {
+	_, _, err := runTunHealthCheckWithRetryCtx(context.Background(), core.RouteModeRule, 2, 5*time.Millisecond, func(_ context.Context, _ string) tunRoundResult {
 		attempts++
 		if attempts == 1 {
-			return errors.New("首轮冷启动超时"), nil
+			return tunRoundResult{ProxyErr: errors.New("首轮冷启动超时")}
 		}
-		return nil, nil
-	})
+		return tunRoundResult{}
+	}, nil)
 	if err != nil || attempts != 2 {
 		t.Fatalf("首轮失败次轮成功应放行: attempts=%d err=%v", attempts, err)
 	}
 
 	failAttempts := 0
-	err2 := runTunHealthCheckWithRetry(core.RouteModeRule, 2, 5*time.Millisecond, func(_ string) (error, error) {
+	_, _, err2 := runTunHealthCheckWithRetryCtx(context.Background(), core.RouteModeRule, 2, 5*time.Millisecond, func(_ context.Context, _ string) tunRoundResult {
 		failAttempts++
-		return errors.New("持续超时"), nil
-	})
+		return tunRoundResult{ProxyErr: errors.New("持续超时")}
+	}, nil)
 	if err2 == nil || failAttempts != 2 || !strings.Contains(err2.Error(), "海外代理通路不可达") {
 		t.Fatalf("两轮均失败应返回海外代理通路不可达: attempts=%d err=%v", failAttempts, err2)
 	}

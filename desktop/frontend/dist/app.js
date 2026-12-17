@@ -604,14 +604,22 @@
 
   /* ---------------- 自检 ---------------- */
 
+  const latencyUI = window.vpsladderLatencyUI || null;
+  const selfCheckGate = latencyUI ? latencyUI.createSelfCheckGate() : (() => {
+    let seq = 0;
+    return { begin: () => ++seq, isLatest: (id) => id === seq };
+  })();
+
   async function runSelfCheck() {
     const a = api();
     if (!a || !a.SelfCheck) return;
+    const seq = selfCheckGate.begin();
     els.scSummary.textContent = '检测中…';
     els.scSummary.className = 'status';
     els.scBody.innerHTML = '';
     try {
       const r = await a.SelfCheck();
+      if (!selfCheckGate.isLatest(seq)) return;
       const anyOK = (r.ports || []).some((p) => p.ok);
       const lvl = (r.summaryLevel === 'ok' || r.summaryLevel === 'warn' || r.summaryLevel === 'bad')
         ? r.summaryLevel
@@ -649,6 +657,7 @@
         : (r.expect || '未知');
       els.scTime.textContent = `检查时间 ${r.checkedAt} · 基准节点 ${baseDesc} · 端口 ${portList}`;
     } catch (e) {
+      if (!selfCheckGate.isLatest(seq)) return;
       els.scSummary.textContent = '自检失败：' + String(e);
       els.scSummary.className = 'status bad';
     }
@@ -747,14 +756,15 @@
     syncNodeHighlights();
   }
 
-  function latencyColorClass(ms) {
-    if (ms == null || ms < 0) return 'bad';
+  function latencyColorClass(ms, ok) {
+    if (latencyUI) return latencyUI.latencyTier(ms, ok !== false);
+    if (ok === false || ms == null || ms <= 0) return 'bad';
     if (ms < 320) return 'ok';
     if (ms < 700) return 'warn';
     return 'bad';
   }
 
-  // 纯 DOM 渲染单节点的分协议延迟徽标（HY2 / R），避免 innerHTML 注入并清晰区分超时与未测
+  // 纯 DOM 渲染单节点的分协议延迟徽标（HY2 / R），避免 innerHTML 注入并清晰区分超时、旧值与未测
   function renderLatBadge(el, name, plan) {
     if (!el) return;
     el.textContent = '';
@@ -762,6 +772,7 @@
     const entry = map[name];
     const hasHy2 = !!(plan && plan.use_hy2);
     const hasReality = !!(plan && plan.use_reality);
+    el.classList.toggle('stale', !!(entry && entry.stale));
     if (!entry || !entry.values) {
       const dash = document.createElement('span');
       dash.className = 'lat-chip dim';
@@ -789,7 +800,7 @@
     rows.forEach((r) => {
       const chip = document.createElement('span');
       const ok = !!(r.item && r.item.ok && r.item.delayMs > 0);
-      chip.className = 'lat-chip ' + (ok ? latencyColorClass(r.item.delayMs) : 'bad');
+      chip.className = 'lat-chip ' + latencyColorClass(r.item ? r.item.delayMs : -1, ok);
 
       const tag = document.createElement('span');
       tag.className = 'lat-tag';
@@ -802,7 +813,8 @@
       el.appendChild(chip);
       tipParts.push(`${r.full}: ${ok ? (r.item.delayMs + 'ms') : (r.item && r.item.error ? r.item.error : '超时')}`);
     });
-    el.title = tipParts.join(' / ') + (entry.testedAt ? ` · 测速 ${entry.testedAt}` : '');
+    const staleSuffix = entry.stale ? '（协议已切换，点击测速刷新）' : '';
+    el.title = tipParts.join(' / ') + (entry.testedAt ? ` · 测速 ${entry.testedAt}` : '') + staleSuffix;
   }
 
   function refreshRenderedLatencies() {
@@ -817,31 +829,54 @@
     });
   }
 
-  function applyLatencyPayload(res) {
+  function applyLatencyPayload(res, scope) {
     if (!res || !Array.isArray(res.values)) return;
-    const grouped = {};
-    res.values.forEach((v) => {
-      if (!v || !v.profile) return;
-      if (!grouped[v.profile]) {
-        grouped[v.profile] = { testedAt: res.testedAt || '', values: {}, error: '' };
+    const effScope = scope === 'all' ? 'all' : 'single';
+    if (latencyUI) {
+      const merged = latencyUI.mergeLatencyState(window.vpsladderDelayMap, res, effScope);
+      window.vpsladderDelayMap = merged.map;
+      if (els.probeTime && merged.updateGlobalProbeTime) {
+        els.probeTime.textContent = merged.globalProbeTimeText;
+        els.probeTime.title = merged.globalProbeTimeTitle;
       }
-      if (v.protocol === 'hy2' || v.protocol === 'reality') {
-        grouped[v.profile].values[v.protocol] = {
-          delayMs: v.delayMs,
-          ok: !!v.ok,
-          error: v.error || '',
-        };
-      } else if (v.error) {
-        grouped[v.profile].error = v.error;
+    } else {
+      const grouped = {};
+      res.values.forEach((v) => {
+        if (!v || !v.profile) return;
+        if (!grouped[v.profile]) {
+          grouped[v.profile] = { testedAt: res.testedAt || '', values: {}, error: '', stale: false };
+        }
+        if (v.protocol === 'hy2' || v.protocol === 'reality') {
+          grouped[v.profile].values[v.protocol] = { delayMs: v.delayMs, ok: !!v.ok, error: v.error || '' };
+        } else if (v.error) {
+          grouped[v.profile].error = v.error;
+        }
+      });
+      window.vpsladderDelayMap = window.vpsladderDelayMap || {};
+      Object.keys(grouped).forEach((name) => {
+        window.vpsladderDelayMap[name] = grouped[name];
+      });
+      if (effScope === 'all' && els.probeTime && res.testedAt) {
+        els.probeTime.textContent = '全节点测速 ' + res.testedAt;
+        els.probeTime.title = '最近一次全节点延迟测量时间：' + res.testedAt;
       }
-    });
-    window.vpsladderDelayMap = window.vpsladderDelayMap || {};
-    Object.keys(grouped).forEach((name) => {
-      window.vpsladderDelayMap[name] = grouped[name];
-    });
-    if (els.probeTime && res.testedAt) {
-      els.probeTime.textContent = '测速 ' + res.testedAt;
-      els.probeTime.title = '最近一次延迟测量时间：' + res.testedAt;
+    }
+    refreshRenderedLatencies();
+    if (effScope === 'all' && window.vpsladderSyncDelayFromPayload) {
+      window.vpsladderSyncDelayFromPayload(res);
+    }
+  }
+
+  function markLatencyStale(profileName) {
+    if (!profileName) return;
+    if (latencyUI) {
+      const next = latencyUI.markProfileLatencyStale(window.vpsladderDelayMap, profileName);
+      if (!next.changed) return;
+      window.vpsladderDelayMap = next.map;
+    } else if (window.vpsladderDelayMap && window.vpsladderDelayMap[profileName]) {
+      window.vpsladderDelayMap[profileName].stale = true;
+    } else {
+      return;
     }
     refreshRenderedLatencies();
   }
@@ -855,7 +890,7 @@
     if (btn) { btn.disabled = true; btn.textContent = '…'; }
     try {
       const res = await a.ProbeAllProfileLatencies();
-      applyLatencyPayload(res);
+      applyLatencyPayload(res, 'all');
     } catch (e) {
       const msg = String(e && e.message ? e.message : e);
       log('err', '全节点延迟检查失败：' + msg);
@@ -2425,6 +2460,7 @@
   window.vpsladderProfiles = () => firstProfile;
   window.vpsladderModal = showModal;
   window.vpsladderApplyLatencies = applyLatencyPayload;
+  window.vpsladderMarkLatencyStale = markLatencyStale;
   window.vpsladderProfileProtocols = (name) => {
     const plan = (name && profilePlans[name]) || null;
     if (!plan) return [];

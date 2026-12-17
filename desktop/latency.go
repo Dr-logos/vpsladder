@@ -120,6 +120,7 @@ func (a *App) ProbeProfileLatencies(name string) (*AllLatencies, error) {
 			defer latencyProbeBusy.Store(false)
 			items, err := a.ProbeAllDelays()
 			if err != nil {
+				aiEvent("error", "probe_profile_latencies", map[string]any{"profile": name, "mode": "tun", "error": err.Error()})
 				return nil, err
 			}
 			var raw []core.ProbeResult
@@ -133,7 +134,9 @@ func (a *App) ProbeProfileLatencies(name string) (*AllLatencies, error) {
 					raw = append(raw, core.ProbeResult{Profile: name, Protocol: proto, DelayMS: -1, OK: false, Error: "超时"})
 				}
 			}
-			return buildAllLatencies(raw), nil
+			out := buildAllLatencies(raw)
+			aiEvent("info", "probe_profile_latencies", map[string]any{"profile": name, "mode": "tun", "results": len(out.Values)})
+			return out, nil
 		}
 		return nil, fmt.Errorf("TUN 模式开启中；请在关闭 TUN 后测其它节点延迟（不会自动修改你的 TUN 设置）")
 	}

@@ -66,9 +66,11 @@ func TestTunWatchdogRollsBackOnFailure(t *testing.T) {
 	proxyMu.Unlock()
 
 	var order []string
-	err = a.runTunWatchdog(
+	_, err = a.runTunWatchdogWithHooks(
+		context.Background(),
 		core.RouteModeRule,
 		func(mode string) error { return fmt.Errorf("国内直连出站（direct）不可达：i/o timeout") },
+		nil,
 		func() { order = append(order, "stop") },
 		func() { order = append(order, "restart-non-tun") },
 	)
@@ -101,9 +103,11 @@ func TestTunWatchdogKeepsTunWhenHealthy(t *testing.T) {
 
 	stopped := false
 	restarted := false
-	err = a.runTunWatchdog(
+	_, err = a.runTunWatchdogWithHooks(
+		context.Background(),
 		core.RouteModeRule,
 		func(string) error { return nil },
+		nil,
 		func() { stopped = true },
 		func() { restarted = true },
 	)
