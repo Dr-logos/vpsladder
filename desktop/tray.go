@@ -40,12 +40,15 @@ type trayViewState struct {
 var (
 	tray trayItems
 
-	trayShowBusy      atomic.Bool
-	trayToggleBusy    atomic.Bool
-	traySysProxyBusy  atomic.Bool
-	trayAutostartBusy atomic.Bool
-	trayRefreshBusy   atomic.Bool
-	trayQuitting      atomic.Bool
+	trayShowBusy        atomic.Bool
+	trayToggleBusy      atomic.Bool
+	traySwitchProfBusy  atomic.Bool
+	traySwitchProtoBusy atomic.Bool
+	traySysProxyBusy    atomic.Bool
+	trayTunBusy         atomic.Bool
+	trayAutostartBusy   atomic.Bool
+	trayRefreshBusy     atomic.Bool
+	trayQuitting        atomic.Bool
 
 	trayLoopHeartbeat atomic.Int64  // UnixNano，独立心跳看门狗检测托盘事件循环失活（G4）
 	trayOSThreadID    atomic.Uint32 // 锁定后的 Win32 托盘消息泵 OS 线程 ID（G3 / G4）
@@ -59,7 +62,10 @@ var (
 
 	trayCooldownMu       sync.Mutex
 	trayLastToggleAt     time.Time
+	trayLastSwitchProfAt time.Time
+	trayLastSwitchProtoAt time.Time
 	trayLastSysProxyAt   time.Time
+	trayLastTunAt        time.Time
 	trayLastAutostartAt  time.Time
 
 	trayQuitMu            sync.Mutex
@@ -82,6 +88,11 @@ var (
 	toggleTrayPopupFn        = func(a *App) bool { return trayPopup.Toggle(a) }
 	closeTrayPopupFn         = func() { trayPopup.Close() }
 	forceNativeTrayMenuFn    = forceNativeTrayMenuFlag
+	trayEmitEventFn          = func(ctx context.Context, name string, data ...any) { runtime.EventsEmit(ctx, name, data...) }
+	trayShowWindowFn         = func(ctx context.Context) {
+		runtime.WindowUnminimise(ctx)
+		runtime.WindowShow(ctx)
+	}
 )
 
 // startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
@@ -169,11 +180,213 @@ func (a *App) trayTogglePopupAsync() {
 
 func (a *App) snapshotTrayPopupView() trayPopupView {
 	st := a.ProxyStatusNow()
-	fallback := ""
-	if st == nil || (st.Profile == "" && st.LastProfile == "") {
-		fallback = a.resolvePreferredProfile()
+	var (
+		profileNames []string
+		availProtos  []string
+		targetProto  string
+	)
+	targetProf := ""
+	if st != nil {
+		if st.Running && st.Profile != "" {
+			targetProf = st.Profile
+		} else if st.LastProfile != "" {
+			targetProf = st.LastProfile
+		}
 	}
-	return buildTrayPopupView(st, autostartEnabled(), fallback)
+	if svc, err := a.ensure(); err == nil {
+		if list, err := svc.List(); err == nil {
+			profileNames = make([]string, 0, len(list))
+			for _, p := range list {
+				profileNames = append(profileNames, p.Connection.Name)
+			}
+			if targetProf == "" && len(profileNames) > 0 {
+				targetProf = profileNames[0]
+			}
+			set := a.readSettings()
+			for _, p := range list {
+				if p.Connection.Name != targetProf {
+					continue
+				}
+				if p.Plan.UseReality {
+					availProtos = append(availProtos, "reality")
+				}
+				if p.Plan.UseHy2 {
+					availProtos = append(availProtos, "hy2")
+				}
+				if st != nil && st.Running && st.Node != "" {
+					targetProto = st.Node
+				} else {
+					targetProto = preferredProtocolForPlan(p.Plan, targetProf, set.Protocols, set.LastProtocol)
+				}
+				break
+			}
+		}
+	}
+	if len(availProtos) == 0 && st != nil && st.Running && len(st.Nodes) > 0 {
+		availProtos = append([]string(nil), st.Nodes...)
+		targetProto = st.Node
+	}
+	return buildTrayPopupView(st, autostartEnabled(), targetProf, profileNames, availProtos, targetProto)
+}
+
+func (a *App) trayTriggerSwitchProfile() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastSwitchProfAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastSwitchProfAt = now
+	trayCooldownMu.Unlock()
+	a.traySwitchProfileAsync()
+}
+
+func (a *App) trayTriggerSwitchProto() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastSwitchProtoAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastSwitchProtoAt = now
+	trayCooldownMu.Unlock()
+	a.traySwitchProtoAsync()
+}
+
+func (a *App) trayTriggerToggleTun() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastTunAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastTunAt = now
+	trayCooldownMu.Unlock()
+	a.trayToggleTunAsync()
+}
+
+func (a *App) traySwitchProfileAsync() {
+	if !traySwitchProfBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer traySwitchProfBusy.Store(false)
+		a.traySwitchProfile()
+		requestTrayRefresh()
+	}()
+}
+
+func (a *App) traySwitchProtoAsync() {
+	if !traySwitchProtoBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer traySwitchProtoBusy.Store(false)
+		a.traySwitchProto()
+		requestTrayRefresh()
+	}()
+}
+
+func (a *App) trayToggleTunAsync() {
+	if !trayTunBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer trayTunBusy.Store(false)
+		a.trayToggleTun()
+		requestTrayRefresh()
+	}()
+}
+
+func (a *App) traySwitchProfile() {
+	svc, err := a.ensure()
+	if err != nil {
+		return
+	}
+	list, err := svc.List()
+	if err != nil || len(list) < 2 {
+		return
+	}
+	names := make([]string, 0, len(list))
+	for _, p := range list {
+		names = append(names, p.Connection.Name)
+	}
+	st := a.ProxyStatusNow()
+	cur := ""
+	running := false
+	if st != nil {
+		running = st.Running
+		if running && st.Profile != "" {
+			cur = st.Profile
+		} else if st.LastProfile != "" {
+			cur = st.LastProfile
+		}
+	}
+	nextName := nextProfileInCycle(names, cur)
+	if nextName == "" {
+		return
+	}
+	if running {
+		_, _ = a.SwitchProxyProfile(nextName)
+		return
+	}
+	a.saveLastProfile(nextName)
+	if ctx := a.getContext(); ctx != nil {
+		trayEmitEventFn(ctx, "tray:profile-selected", nextName)
+	}
+}
+
+func (a *App) traySwitchProto() {
+	st := a.ProxyStatusNow()
+	if st != nil && st.Running {
+		other := nextProtocolForTray(st.Nodes, st.Node)
+		if other == "" {
+			return
+		}
+		_, _ = a.SwitchProxyNode(other)
+		return
+	}
+	target := a.resolvePreferredProfile()
+	if target == "" {
+		return
+	}
+	svc, err := a.ensure()
+	if err != nil {
+		return
+	}
+	p, err := svc.Get(target)
+	if err != nil {
+		return
+	}
+	var avail []string
+	if p.Plan.UseReality {
+		avail = append(avail, "reality")
+	}
+	if p.Plan.UseHy2 {
+		avail = append(avail, "hy2")
+	}
+	set := a.readSettings()
+	cur := preferredProtocolForPlan(p.Plan, target, set.Protocols, set.LastProtocol)
+	other := nextProtocolForTray(avail, cur)
+	if other == "" {
+		return
+	}
+	_, _ = a.SetProfileProtocol(target, other)
+}
+
+func (a *App) trayToggleTun() {
+	want := !a.TunMode()
+	if want {
+		// 前三次风险确认未完成或非管理员需要 UAC 提权时，唤起主窗口走完整弹窗确认/提权流程
+		if a.TunNoticeCount() < maxTunNoticeCount || !isAdminFn() {
+			a.trayShowWindowAsync()
+			if ctx := a.getContext(); ctx != nil {
+				trayEmitEventFn(ctx, "tray:request-tun-on")
+			}
+			return
+		}
+	}
+	_, _ = a.SetTunMode(want)
 }
 
 func (a *App) trayTriggerToggleProxy() {
@@ -309,8 +522,7 @@ func (a *App) trayShowWindowAsync() {
 		go func() {
 			defer close(done)
 			defer func() { _ = recover() }()
-			runtime.WindowUnminimise(ctx)
-			runtime.WindowShow(ctx)
+			trayShowWindowFn(ctx)
 		}()
 		select {
 		case <-done:
@@ -556,11 +768,7 @@ func (a *App) trayRefresh() {
 		systray.SetTooltip(next.tooltip)
 	}
 	if trayPopup.isVisible() {
-		fallback := ""
-		if st == nil || (st.Profile == "" && st.LastProfile == "") {
-			fallback = a.resolvePreferredProfile()
-		}
-		trayPopup.RefreshView(buildTrayPopupView(st, autostartEnabled(), fallback))
+		trayPopup.RefreshView(a.snapshotTrayPopupView())
 	}
 	logSlowOp("tray_refresh", start, time.Second, nil)
 }

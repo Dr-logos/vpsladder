@@ -682,6 +682,19 @@
 
   if (window.vpsladderProfiles) profileName = window.vpsladderProfiles() || '';
 
+  if (window.runtime && window.runtime.EventsOn) {
+    window.runtime.EventsOn('tray:request-tun-on', () => {
+      if (!el.tunMode || busy || el.tunMode.checked) return;
+      el.tunMode.checked = true;
+      toggleTunMode();
+    });
+    window.runtime.EventsOn('tray:profile-selected', (name) => {
+      if (!running && name && window.vpsladderSetProfile) {
+        window.vpsladderSetProfile(String(name), true);
+      }
+    });
+  }
+
   refresh();
   setInterval(refresh, 1000);
 })();

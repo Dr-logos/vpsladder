@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"image"
@@ -176,16 +177,39 @@ func TestTrayPopupPositioningAllTaskbarEdgesAndMultiMonitor(t *testing.T) {
 	}
 }
 
-// TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce 验证 DPI 缩放布局、点击命中、键盘跳过禁用项与再次右键防抖关闭。
+// TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce 验证无品牌图标行的新 8 项布局（含切换节点/切换协议/TUN/双列底栏）、DPI 缩放、命中、键盘跳过禁用项与再次右键防抖关闭。
 func TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce(t *testing.T) {
-	stoppedView := buildTrayPopupView(&ProxyStatus{Running: false, LastProfile: "demo"}, true, "demo")
+	if got := nextProfileInCycle([]string{"a", "b", "c"}, "a"); got != "b" {
+		t.Fatalf("nextProfileInCycle(a) = %q，期望 b", got)
+	}
+	if got := nextProfileInCycle([]string{"a", "b"}, "b"); got != "a" {
+		t.Fatalf("nextProfileInCycle(b) 应循环回 a，实际 %q", got)
+	}
+	if got := nextProfileInCycle([]string{"only"}, "only"); got != "" {
+		t.Fatalf("单节点不应返回下一节点，实际 %q", got)
+	}
+	if got := nextProtocolForTray([]string{"reality", "hy2"}, "reality"); got != "hy2" {
+		t.Fatalf("nextProtocolForTray(reality) = %q，期望 hy2", got)
+	}
+	if got := nextProtocolForTray([]string{"reality"}, "reality"); got != "" {
+		t.Fatalf("单协议不应返回备用协议，实际 %q", got)
+	}
+
+	// 单节点 + 单协议 + 停机态：索引 1(切换节点)、2(切换协议)、3(系统代理) 均禁用
+	stoppedView := buildTrayPopupView(&ProxyStatus{Running: false, LastProfile: "demo"}, true, "demo", []string{"demo"}, []string{"reality"}, "reality")
 	layout100 := computeTrayPopupLayout(1.0, stoppedView)
 	layout150 := computeTrayPopupLayout(1.5, stoppedView)
 	if layout150.Width <= layout100.Width || layout150.Height <= layout100.Height {
 		t.Fatalf("150%% DPI 应等比放大: 100%%=(%d,%d) 150%%=(%d,%d)", layout100.Width, layout100.Height, layout150.Width, layout150.Height)
 	}
-	if len(layout100.Items) != 5 {
-		t.Fatalf("应包含 5 个交互项，实际 %d", len(layout100.Items))
+	if len(layout100.Items) != 8 {
+		t.Fatalf("应包含 8 个交互项，实际 %d", len(layout100.Items))
+	}
+	// 确认双列底栏（显示主窗口 / 退出）左右不重叠且同高
+	showRect := layout100.Items[6].Rect
+	quitRect := layout100.Items[7].Rect
+	if showRect.Top != quitRect.Top || showRect.Right >= quitRect.Left {
+		t.Fatalf("双列底栏坐标异常: show=%+v quit=%+v", showRect, quitRect)
 	}
 
 	// 命中测试第一个按钮（启动代理）
@@ -197,19 +221,19 @@ func TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce(t *testing.T) {
 		t.Fatalf("空白处命中测试应返回 -1，实际 %d", hit)
 	}
 
-	// 停机态下第 2 项（系统代理）应为禁用态，键盘焦点导航应自动跳过它
-	if !layout100.Items[2].Disabled {
-		t.Fatal("停机态下系统代理项应禁用")
+	// 停机单节点单协议下，索引 1/2/3 禁用，键盘应从 0(启动代理) 直接跳到 4(TUN 模式)
+	if !layout100.Items[1].Disabled || !layout100.Items[2].Disabled || !layout100.Items[3].Disabled {
+		t.Fatalf("停机单节点单协议时 1/2/3 项应禁用: %v/%v/%v", layout100.Items[1].Disabled, layout100.Items[2].Disabled, layout100.Items[3].Disabled)
 	}
 	f0 := nextPopupFocusIndex(layout100.Items, -1, 1) // 0: 启动代理
-	f1 := nextPopupFocusIndex(layout100.Items, f0, 1) // 1: 显示主窗口
-	f2 := nextPopupFocusIndex(layout100.Items, f1, 1) // 应跳过禁用的 2，直接到 3: 开机自启
-	if f0 != 0 || f1 != 1 || f2 != 3 {
+	f1 := nextPopupFocusIndex(layout100.Items, f0, 1) // 跳过 1/2/3，直接到 4: TUN 模式
+	f2 := nextPopupFocusIndex(layout100.Items, f1, 1) // 5: 开机自启
+	if f0 != 0 || f1 != 4 || f2 != 5 {
 		t.Fatalf("键盘向下导航未正确跳过禁用项: %d -> %d -> %d", f0, f1, f2)
 	}
-	fBack := nextPopupFocusIndex(layout100.Items, f2, -1) // 向上应跳过 2 回到 1
-	if fBack != 1 {
-		t.Fatalf("键盘向上导航应回到 1，实际 %d", fBack)
+	fBack := nextPopupFocusIndex(layout100.Items, f1, -1) // 向上跳过 3/2/1 回到 0
+	if fBack != 0 {
+		t.Fatalf("键盘向上导航应回到 0，实际 %d", fBack)
 	}
 
 	// 再次右键防抖关闭判定
@@ -222,6 +246,70 @@ func TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce(t *testing.T) {
 	}
 	if shouldToggleClosePopup(false, now-int64(500*time.Millisecond), now, trayPopupToggleDebounce) {
 		t.Fatal("失焦 500ms 后右键应正常重新打开")
+	}
+}
+
+// TestTrayToggleTunRespectsNoticeCountAndAdmin 验证托盘开关 TUN：
+// 1) 前三次风险确认未满或非管理员时，唤起主窗口并派发 tray:request-tun-on，绝不绕过确认与 UAC；
+// 2) 满 3 次且已提权时直接在后台开启 TUN；关闭 TUN 始终直接后台安全关闭。
+func TestTrayToggleTunRespectsNoticeCountAndAdmin(t *testing.T) {
+	resetProxyTestState(t)
+	origAdmin := isAdminFn
+	origEmit := trayEmitEventFn
+	origShow := trayShowWindowFn
+	t.Cleanup(func() {
+		isAdminFn = origAdmin
+		trayEmitEventFn = origEmit
+		trayShowWindowFn = origShow
+	})
+
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	app.setContext(context.Background())
+
+	var emitted []string
+	trayEmitEventFn = func(_ context.Context, name string, _ ...any) {
+		emitted = append(emitted, name)
+	}
+	trayShowWindowFn = func(_ context.Context) {}
+
+	// 1. 即使已管理员，前三次确认未满（count=0）-> 派发事件走主窗口弹窗，不直接改 TunMode
+	isAdminFn = func() bool { return true }
+	app.trayToggleTun()
+	if len(emitted) != 1 || emitted[0] != "tray:request-tun-on" {
+		t.Fatalf("未满 3 次确认应派发 tray:request-tun-on，实际 %v", emitted)
+	}
+	if app.TunMode() {
+		t.Fatal("未确认前不应直接开启 TunMode")
+	}
+
+	// 2. 满 3 次但非管理员 -> 仍派发事件走主窗口 UAC 提示
+	for i := 0; i < 3; i++ {
+		if _, err := app.ConfirmTunNotice(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isAdminFn = func() bool { return false }
+	app.trayToggleTun()
+	if len(emitted) != 2 || emitted[1] != "tray:request-tun-on" {
+		t.Fatalf("非管理员开 TUN 应派发 tray:request-tun-on，实际 %v", emitted)
+	}
+
+	// 3. 满 3 次且已管理员（停机态）-> 直接在后台开启 TunMode，不再弹主窗口事件
+	isAdminFn = func() bool { return true }
+	app.trayToggleTun()
+	if len(emitted) != 2 {
+		t.Fatalf("满 3 次且已管理员应直接后台开启，不应再派发事件：%v", emitted)
+	}
+	if !app.TunMode() {
+		t.Fatal("满 3 次且已管理员后应已开启 TunMode")
+	}
+
+	// 4. 关 TUN 始终直接后台安全关闭
+	app.trayToggleTun()
+	if app.TunMode() {
+		t.Fatal("托盘再次点击 TUN 应直接关闭 TunMode")
 	}
 }
 
@@ -392,20 +480,21 @@ func TestTrayPopupRealGDIPaintSmoke(t *testing.T) {
 		Running:   true,
 		Profile:   "edge-tokyo",
 		Node:      "reality",
+		Nodes:     []string{"reality", "hy2"},
 		RouteMode: "rule",
 		TunMode:   true,
 		Down:      184320,
 		Up:        24576,
 		Uptime:    "12:34",
-	}, true, "edge-tokyo")
+	}, true, "edge-tokyo", []string{"edge-tokyo", "demo-lax"}, []string{"reality", "hy2"}, "reality")
 	idleView := buildTrayPopupView(&ProxyStatus{
 		Running:     false,
 		LastProfile: "demo-node",
 		RouteMode:   "rule",
-	}, false, "demo-node")
+	}, false, "demo-node", []string{"demo-node", "edge-tokyo"}, []string{"reality", "hy2"}, "hy2")
 
 	img1 := renderView(1.5, connView, 1, -1)
-	img2 := renderView(1.5, idleView, 0, 3)
+	img2 := renderView(1.5, idleView, 4, 6)
 
 	if outDir := os.Getenv("VPSLADDER_DUMP_POPUP_PREVIEW"); outDir != "" {
 		for name, im := range map[string]*image.NRGBA{"tray_popup_connected.png": img1, "tray_popup_idle.png": img2} {

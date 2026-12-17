@@ -53,7 +53,9 @@ const (
 	popupVKReturn   = 0x0D
 	popupVKEscape   = 0x1B
 	popupVKSpace    = 0x20
+	popupVKLeft     = 0x25
 	popupVKUp       = 0x26
+	popupVKRight    = 0x27
 	popupVKDown     = 0x28
 
 	popupTMELeave = 0x00000002
@@ -98,10 +100,10 @@ const (
 	popupDTNoPrefix    = 0x00000800
 	popupDTEndEllipsis = 0x00008000
 
-	trayPopupClassName     = "vpsladderTrayPopupClass"
-	trayPopupLogicalW      = 292
-	trayPopupLogicalH      = 328
-	trayPopupMarginDP      = 8
+	trayPopupClassName      = "vpsladderTrayPopupClass"
+	trayPopupLogicalW       = 292
+	trayPopupLogicalH       = 346
+	trayPopupMarginDP       = 8
 	trayPopupToggleDebounce = 240 * time.Millisecond
 )
 
@@ -227,27 +229,34 @@ type trayPopupAction int
 const (
 	trayPopupActNone trayPopupAction = iota
 	trayPopupActToggle
-	trayPopupActShow
+	trayPopupActSwitchProfile
+	trayPopupActSwitchProto
 	trayPopupActSysProxy
+	trayPopupActTunMode
 	trayPopupActAutostart
+	trayPopupActShow
 	trayPopupActQuit
 )
 
 // trayPopupView 是自定义深色托盘面板的不可变渲染快照。
 type trayPopupView struct {
-	Running      bool
-	HasError     bool
-	StatusBadge  string // 已连接 | 已连接·TUN | 连接异常 | 未连接
-	NodeSummary  string // 节点 · 协议 · 分流模式
-	SpeedSummary string // ↓ 0 B/s  ↑ 0 B/s
-	UptimeText   string // 运行 01:23
-	ErrorSummary string
-	ToggleLabel  string // 启动代理 | 停止代理
-	SysProxyOn   bool
-	SysProxyText string // 已开 | 已关 | TUN接管
-	SysDisabled  bool
-	AutostartOn  bool
-	TunMode      bool
+	Running             bool
+	HasError            bool
+	NodeSummary         string // 节点 · 协议 · 分流模式
+	SpeedSummary        string // ↓ 0 B/s  ↑ 0 B/s
+	UptimeText          string // 运行 01:23
+	ErrorSummary        string
+	ToggleLabel         string // 启动代理 | 停止代理
+	SwitchProfileText   string // → <下一节点> | 仅 1 个
+	SwitchProfileDis    bool
+	SwitchProtoText     string // REALITY | HY2 | 单协议 | —
+	SwitchProtoDis      bool
+	SysProxyOn          bool
+	SysProxyText        string // 已开 | 已关 | TUN 接管
+	SysDisabled         bool
+	TunMode             bool
+	TunModeText         string // 已开 | 已关
+	AutostartOn         bool
 }
 
 type trayPopupItem struct {
@@ -257,6 +266,7 @@ type trayPopupItem struct {
 	BadgeKind string // "" | "ok" | "muted" | "accent"
 	Rect      winRect
 	Primary   bool
+	Footer    bool
 	Danger    bool
 	Disabled  bool
 }
@@ -265,37 +275,108 @@ type trayPopupLayout struct {
 	Width       int32
 	Height      int32
 	Scale       float64
-	HeaderRect  winRect
 	CardRect    winRect
 	DividerY    int32
 	Items       []trayPopupItem
 	CornerRadPx int32
 }
 
-// buildTrayPopupView 根据最新 ProxyStatus 构造托盘面板展示数据，与主界面口径一致。
-func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string) trayPopupView {
-	v := trayPopupView{
-		AutostartOn: autostart,
-		ToggleLabel: "启动代理",
-		StatusBadge: "未连接",
-		SysProxyText: "已关",
-		SysDisabled: true,
+// nextProfileInCycle 按节点列表顺序返回当前节点之后的下一个节点；节点数不足 2 个时返回空串。
+func nextProfileInCycle(names []string, current string) string {
+	if len(names) < 2 {
+		return ""
 	}
+	for i, n := range names {
+		if n == current {
+			return names[(i+1)%len(names)]
+		}
+	}
+	return names[0]
+}
+
+// nextProtocolForTray 返回当前节点可用的备用协议（reality <-> hy2）；单协议节点返回空串。
+func nextProtocolForTray(avail []string, current string) string {
+	if len(avail) < 2 {
+		return ""
+	}
+	for _, p := range avail {
+		if p != current {
+			return p
+		}
+	}
+	return ""
+}
+
+func shortProtocolLabel(proto string) string {
+	switch proto {
+	case "reality":
+		return "REALITY"
+	case "hy2":
+		return "HY2"
+	default:
+		return "—"
+	}
+}
+
+// buildTrayPopupView 根据最新 ProxyStatus 与节点/协议列表构造托盘面板展示数据，与主界面口径一致。
+func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string, profileNames, availProtos []string, effectiveProto string) trayPopupView {
+	v := trayPopupView{
+		AutostartOn:       autostart,
+		ToggleLabel:       "启动代理",
+		SwitchProfileText: "仅 1 个",
+		SwitchProfileDis:  true,
+		SwitchProtoText:   "—",
+		SwitchProtoDis:    true,
+		SysProxyText:      "已关",
+		SysDisabled:       true,
+		TunModeText:       "已关",
+	}
+
+	curProf := fallbackProfile
+	if st != nil {
+		v.Running = st.Running
+		v.TunMode = st.TunMode
+		v.SysProxyOn = st.SysProxy
+		v.HasError = st.Error != ""
+		v.ErrorSummary = st.Error
+		if st.TunMode {
+			v.TunModeText = "已开"
+		}
+		if st.Running && st.Profile != "" {
+			curProf = st.Profile
+		} else if st.LastProfile != "" {
+			curProf = st.LastProfile
+		}
+	}
+
+	if nextProf := nextProfileInCycle(profileNames, curProf); nextProf != "" {
+		v.SwitchProfileText = "→ " + nextProf
+		v.SwitchProfileDis = false
+	} else if len(profileNames) == 0 {
+		v.SwitchProfileText = "无节点"
+	}
+
+	curProto := effectiveProto
+	if st != nil && st.Running && st.Node != "" {
+		curProto = st.Node
+	}
+	if len(availProtos) >= 2 && curProto != "" {
+		v.SwitchProtoText = shortProtocolLabel(curProto)
+		v.SwitchProtoDis = false
+	} else if len(availProtos) == 1 {
+		v.SwitchProtoText = shortProtocolLabel(availProtos[0]) + "·单"
+		v.SwitchProtoDis = true
+	}
+
 	if st == nil {
-		if fallbackProfile != "" {
-			v.NodeSummary = "默认节点 · " + fallbackProfile
+		if curProf != "" {
+			v.NodeSummary = "未启动 · " + curProf
 		} else {
 			v.NodeSummary = "尚未配置节点"
 		}
 		v.SpeedSummary = "点击下方启动本地代理"
 		return v
 	}
-
-	v.Running = st.Running
-	v.TunMode = st.TunMode
-	v.SysProxyOn = st.SysProxy
-	v.HasError = st.Error != ""
-	v.ErrorSummary = st.Error
 
 	modeLabel := "智能分流"
 	if st.RouteMode == "global" {
@@ -305,11 +386,9 @@ func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string)
 	if st.Running {
 		v.ToggleLabel = "停止代理"
 		if st.TunMode {
-			v.StatusBadge = "已连接 · TUN"
 			v.SysProxyText = "TUN 接管"
 			v.SysDisabled = true
 		} else {
-			v.StatusBadge = "已连接"
 			v.SysDisabled = false
 			if st.SysProxy {
 				v.SysProxyText = "已开"
@@ -317,18 +396,14 @@ func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string)
 				v.SysProxyText = "已关"
 			}
 		}
-		proto := protoDisplayName(st.Node)
-		if proto == "" {
+		proto := shortProtocolLabel(st.Node)
+		if proto == "—" {
 			proto = st.Node
 		}
-		prof := st.Profile
-		if prof == "" {
-			prof = fallbackProfile
-		}
-		if prof != "" && proto != "" {
-			v.NodeSummary = fmt.Sprintf("%s · %s · %s", prof, proto, modeLabel)
-		} else if prof != "" {
-			v.NodeSummary = fmt.Sprintf("%s · %s", prof, modeLabel)
+		if curProf != "" && proto != "" {
+			v.NodeSummary = fmt.Sprintf("%s · %s · %s", curProf, proto, modeLabel)
+		} else if curProf != "" {
+			v.NodeSummary = fmt.Sprintf("%s · %s", curProf, modeLabel)
 		} else {
 			v.NodeSummary = modeLabel
 		}
@@ -339,15 +414,8 @@ func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string)
 		return v
 	}
 
-	if st.Error != "" {
-		v.StatusBadge = "连接异常"
-	}
-	prof := st.LastProfile
-	if prof == "" {
-		prof = fallbackProfile
-	}
-	if prof != "" {
-		v.NodeSummary = fmt.Sprintf("未启动 · %s · %s", prof, modeLabel)
+	if curProf != "" {
+		v.NodeSummary = fmt.Sprintf("未启动 · %s · %s", curProf, modeLabel)
 	} else {
 		v.NodeSummary = "还没有节点 · 打开主界面部署"
 	}
@@ -366,7 +434,7 @@ func scaleDP(dp int, scale float64) int32 {
 	return int32(float64(dp)*scale + 0.5)
 }
 
-// computeTrayPopupLayout 按当前显示器 DPI 缩放计算所有卡片与按钮命中矩形。
+// computeTrayPopupLayout 按当前显示器 DPI 缩放计算状态卡、快捷切换项与底部双按钮的命中矩形。
 func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 	if scale < 0.75 {
 		scale = 1.0
@@ -377,11 +445,23 @@ func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 	pad := s(12)
 	innerR := w - pad
 
+	profKind := "muted"
+	if !view.SwitchProfileDis {
+		profKind = "accent"
+	}
+	protoKind := "muted"
+	if !view.SwitchProtoDis {
+		protoKind = "accent"
+	}
 	sysKind := "muted"
 	if view.TunMode && view.Running {
 		sysKind = "accent"
 	} else if view.SysProxyOn && !view.SysDisabled {
 		sysKind = "ok"
+	}
+	tunKind := "muted"
+	if view.TunMode {
+		tunKind = "ok"
 	}
 	autoBadge := "已关"
 	autoKind := "muted"
@@ -390,38 +470,66 @@ func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 		autoKind = "ok"
 	}
 
+	footGap := s(8)
+	footW := (innerR - pad - footGap) / 2
+
 	items := []trayPopupItem{
 		{
 			Action:  trayPopupActToggle,
 			Label:   view.ToggleLabel,
-			Rect:    winRect{Left: pad, Top: s(116), Right: innerR, Bottom: s(152)},
+			Rect:    winRect{Left: pad, Top: s(76), Right: innerR, Bottom: s(110)},
 			Primary: !view.Running,
 			Danger:  view.Running,
 		},
 		{
-			Action: trayPopupActShow,
-			Label:  "显示主窗口",
-			Rect:   winRect{Left: pad, Top: s(162), Right: innerR, Bottom: s(196)},
+			Action:    trayPopupActSwitchProfile,
+			Label:     "切换节点",
+			Badge:     view.SwitchProfileText,
+			BadgeKind: profKind,
+			Rect:      winRect{Left: pad, Top: s(118), Right: innerR, Bottom: s(150)},
+			Disabled:  view.SwitchProfileDis,
+		},
+		{
+			Action:    trayPopupActSwitchProto,
+			Label:     "切换协议",
+			Badge:     view.SwitchProtoText,
+			BadgeKind: protoKind,
+			Rect:      winRect{Left: pad, Top: s(152), Right: innerR, Bottom: s(184)},
+			Disabled:  view.SwitchProtoDis,
 		},
 		{
 			Action:    trayPopupActSysProxy,
 			Label:     "系统代理",
 			Badge:     view.SysProxyText,
 			BadgeKind: sysKind,
-			Rect:      winRect{Left: pad, Top: s(198), Right: innerR, Bottom: s(232)},
+			Rect:      winRect{Left: pad, Top: s(186), Right: innerR, Bottom: s(218)},
 			Disabled:  view.SysDisabled,
+		},
+		{
+			Action:    trayPopupActTunMode,
+			Label:     "TUN 模式",
+			Badge:     view.TunModeText,
+			BadgeKind: tunKind,
+			Rect:      winRect{Left: pad, Top: s(220), Right: innerR, Bottom: s(252)},
 		},
 		{
 			Action:    trayPopupActAutostart,
 			Label:     "开机自启",
 			Badge:     autoBadge,
 			BadgeKind: autoKind,
-			Rect:      winRect{Left: pad, Top: s(234), Right: innerR, Bottom: s(268)},
+			Rect:      winRect{Left: pad, Top: s(254), Right: innerR, Bottom: s(286)},
+		},
+		{
+			Action: trayPopupActShow,
+			Label:  "显示主窗口",
+			Rect:   winRect{Left: pad, Top: s(302), Right: pad + footW, Bottom: s(334)},
+			Footer: true,
 		},
 		{
 			Action: trayPopupActQuit,
-			Label:  "退出 vpsladder",
-			Rect:   winRect{Left: pad, Top: s(282), Right: innerR, Bottom: s(316)},
+			Label:  "退出",
+			Rect:   winRect{Left: pad + footW + footGap, Top: s(302), Right: innerR, Bottom: s(334)},
+			Footer: true,
 			Danger: true,
 		},
 	}
@@ -430,9 +538,8 @@ func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 		Width:       w,
 		Height:      h,
 		Scale:       scale,
-		HeaderRect:  winRect{Left: pad, Top: s(12), Right: innerR, Bottom: s(40)},
-		CardRect:    winRect{Left: pad, Top: s(48), Right: innerR, Bottom: s(106)},
-		DividerY:    s(275),
+		CardRect:    winRect{Left: pad, Top: s(12), Right: innerR, Bottom: s(68)},
+		DividerY:    s(294),
 		Items:       items,
 		CornerRadPx: s(10),
 	}
@@ -865,12 +972,18 @@ func (c *trayPopupController) invokeAction(hwnd uintptr, act trayPopupAction) {
 	switch act {
 	case trayPopupActToggle:
 		a.trayTriggerToggleProxy()
-	case trayPopupActShow:
-		a.trayShowWindowAsync()
+	case trayPopupActSwitchProfile:
+		a.trayTriggerSwitchProfile()
+	case trayPopupActSwitchProto:
+		a.trayTriggerSwitchProto()
 	case trayPopupActSysProxy:
 		a.trayTriggerToggleSysProxy()
+	case trayPopupActTunMode:
+		a.trayTriggerToggleTun()
 	case trayPopupActAutostart:
 		a.trayTriggerToggleAutostart()
+	case trayPopupActShow:
+		a.trayShowWindowAsync()
 	case trayPopupActQuit:
 		a.trayQuitAsync()
 	}
@@ -977,13 +1090,13 @@ func trayPopupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		case popupVKEscape:
 			c.hideOnUIThread(hwnd, false)
 			return 0
-		case popupVKDown, popupVKTab:
+		case popupVKDown, popupVKTab, popupVKRight:
 			c.mu.Lock()
 			c.focusIdx = nextPopupFocusIndex(c.layout.Items, c.focusIdx, 1)
 			c.mu.Unlock()
 			_, _, _ = popupProcInvalidateRect.Call(hwnd, 0, 0)
 			return 0
-		case popupVKUp:
+		case popupVKUp, popupVKLeft:
 			c.mu.Lock()
 			c.focusIdx = nextPopupFocusIndex(c.layout.Items, c.focusIdx, -1)
 			c.mu.Unlock()
@@ -1202,46 +1315,26 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 	_, _, _ = popupProcDeleteObject.Call(bgBrush)
 	strokeRoundOutline(memDC, winRect{Left: 0, Top: 0, Right: w, Bottom: h}, layout.CornerRadPx, pal.border, 1)
 
-	fontLogo := makePopupFont(s(12), popupFWBold, "Segoe UI")
-	fontTitle := makePopupFont(s(14), popupFWSemiBold, "Microsoft YaHei UI")
 	fontBody := makePopupFont(s(12), popupFWNormal, "Microsoft YaHei UI")
 	fontSemi := makePopupFont(s(12), popupFWSemiBold, "Microsoft YaHei UI")
 	fontSmall := makePopupFont(s(11), popupFWNormal, "Microsoft YaHei UI")
-	defer popupProcDeleteObject.Call(fontLogo)
-	defer popupProcDeleteObject.Call(fontTitle)
 	defer popupProcDeleteObject.Call(fontBody)
 	defer popupProcDeleteObject.Call(fontSemi)
 	defer popupProcDeleteObject.Call(fontSmall)
 
-	// 2. 顶部品牌栏 + 状态胶囊
-	hr := layout.HeaderRect
-	logoRect := winRect{Left: hr.Left, Top: hr.Top + s(2), Right: hr.Left + s(24), Bottom: hr.Top + s(26)}
-	fillRoundBox(memDC, logoRect, s(6), pal.accent, pal.accent, 0)
-	drawTextBox(memDC, fontLogo, "VL", logoRect, pal.accentText, popupDTCenter|popupDTVCenter|popupDTSingleLine)
-
-	brandRect := winRect{Left: logoRect.Right + s(8), Top: hr.Top, Right: hr.Right - s(92), Bottom: hr.Bottom}
-	drawTextBox(memDC, fontTitle, "vpsladder", brandRect, pal.textPrimary, popupDTLeft|popupDTVCenter|popupDTSingleLine)
+	// 2. 顶部当前节点与实时速率信息卡（内置状态色点，不再重复占一整行品牌图标栏）
+	cr := layout.CardRect
+	fillRoundBox(memDC, cr, s(8), pal.cardBg, pal.cardBorder, 1)
 
 	statusCol := pal.textMuted
-	statusBg := pal.pillBg
 	if view.Running {
 		statusCol = pal.ok
-		statusBg = pal.okBg
 	} else if view.HasError {
 		statusCol = pal.danger
-		statusBg = pal.dangerBg
 	}
-	pillW := s(76)
-	if view.Running && view.TunMode {
-		pillW = s(106)
-	} else if !view.Running && view.HasError {
-		pillW = s(90)
-	}
-	pillRect := winRect{Left: hr.Right - pillW, Top: hr.Top + s(3), Right: hr.Right, Bottom: hr.Bottom - s(3)}
-	fillRoundBox(memDC, pillRect, s(10), statusBg, pal.cardBorder, 1)
-	dotR := s(3)
-	dotCX := pillRect.Left + s(11)
-	dotCY := (pillRect.Top + pillRect.Bottom) / 2
+	dotR := s(4)
+	dotCX := cr.Left + s(13)
+	dotCY := cr.Top + s(18)
 	dotBrush, _, _ := popupProcCreateSolidBrush.Call(uintptr(statusCol))
 	dotPen, _, _ := popupProcCreatePen.Call(popupPSolid, 1, uintptr(statusCol))
 	ob, _, _ := popupProcSelectObject.Call(memDC, dotBrush)
@@ -1252,18 +1345,12 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 	_, _, _ = popupProcDeleteObject.Call(dotBrush)
 	_, _, _ = popupProcDeleteObject.Call(dotPen)
 
-	pillTextRect := winRect{Left: dotCX + dotR + s(5), Top: pillRect.Top, Right: pillRect.Right - s(6), Bottom: pillRect.Bottom}
-	drawTextBox(memDC, fontSmall, view.StatusBadge, pillTextRect, statusCol, popupDTLeft|popupDTVCenter|popupDTSingleLine|popupDTEndEllipsis)
-
-	// 3. 当前节点与实时速率信息卡
-	cr := layout.CardRect
-	fillRoundBox(memDC, cr, s(8), pal.cardBg, pal.cardBorder, 1)
-	nodeLine := winRect{Left: cr.Left + s(10), Top: cr.Top + s(8), Right: cr.Right - s(10), Bottom: cr.Top + s(27)}
+	nodeLine := winRect{Left: dotCX + dotR + s(7), Top: cr.Top + s(8), Right: cr.Right - s(10), Bottom: cr.Top + s(28)}
 	drawTextBox(memDC, fontSemi, view.NodeSummary, nodeLine, pal.textPrimary, popupDTLeft|popupDTVCenter|popupDTSingleLine|popupDTEndEllipsis)
 
 	speedRight := cr.Right - s(10)
 	if view.UptimeText != "" {
-		upRect := winRect{Left: cr.Right - s(76), Top: cr.Top + s(31), Right: cr.Right - s(10), Bottom: cr.Bottom - s(8)}
+		upRect := winRect{Left: cr.Right - s(76), Top: cr.Top + s(31), Right: cr.Right - s(10), Bottom: cr.Bottom - s(7)}
 		drawTextBox(memDC, fontSmall, view.UptimeText, upRect, pal.textMuted, popupDTRight|popupDTVCenter|popupDTSingleLine)
 		speedRight = upRect.Left - s(6)
 	}
@@ -1271,16 +1358,16 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 	if !view.Running && view.HasError {
 		speedColor = pal.danger
 	}
-	speedLine := winRect{Left: cr.Left + s(10), Top: cr.Top + s(31), Right: speedRight, Bottom: cr.Bottom - s(8)}
+	speedLine := winRect{Left: cr.Left + s(10), Top: cr.Top + s(31), Right: speedRight, Bottom: cr.Bottom - s(7)}
 	drawTextBox(memDC, fontSmall, view.SpeedSummary, speedLine, speedColor, popupDTLeft|popupDTVCenter|popupDTSingleLine|popupDTEndEllipsis)
 
-	// 4. 分割线
+	// 3. 分割线
 	divRect := winRect{Left: cr.Left, Top: layout.DividerY, Right: cr.Right, Bottom: layout.DividerY + 1}
 	divBrush, _, _ := popupProcCreateSolidBrush.Call(uintptr(pal.divider))
 	_, _, _ = popupProcFillRect.Call(memDC, uintptr(unsafe.Pointer(&divRect)), divBrush)
 	_, _, _ = popupProcDeleteObject.Call(divBrush)
 
-	// 5. 操作按钮列表
+	// 4. 操作按钮与快捷切换列表
 	for i, it := range layout.Items {
 		hovered := i == hoverIdx && !it.Disabled
 		focused := i == focusIdx && !it.Disabled
@@ -1302,23 +1389,47 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 			fillRoundBox(memDC, it.Rect, s(8), bg, pal.dangerBorder, 1)
 			drawTextBox(memDC, fontSemi, it.Label, it.Rect, pal.danger, popupDTCenter|popupDTVCenter|popupDTSingleLine)
 
+		case it.Footer:
+			bg := pal.cardBg
+			bd := pal.cardBorder
+			txtCol := pal.textPrimary
+			if it.Danger {
+				txtCol = pal.textSecondary
+				if hovered {
+					bg = pal.dangerHover
+					bd = pal.dangerBorder
+					txtCol = pal.danger
+				}
+			} else if hovered {
+				bg = pal.rowHover
+			}
+			fillRoundBox(memDC, it.Rect, s(7), bg, bd, 1)
+			drawTextBox(memDC, fontBody, it.Label, it.Rect, txtCol, popupDTCenter|popupDTVCenter|popupDTSingleLine)
+
 		default:
 			if hovered {
-				bg := pal.rowHover
-				if it.Danger {
-					bg = pal.dangerHover
-				}
-				fillRoundBox(memDC, it.Rect, s(7), bg, bg, 0)
+				fillRoundBox(memDC, it.Rect, s(7), pal.rowHover, pal.rowHover, 0)
 			}
 			txtCol := pal.textPrimary
 			if it.Disabled {
 				txtCol = pal.textMuted
-			} else if it.Danger && hovered {
-				txtCol = pal.danger
-			} else if it.Danger {
-				txtCol = pal.textSecondary
 			}
-			labelRect := winRect{Left: it.Rect.Left + s(10), Top: it.Rect.Top, Right: it.Rect.Right - s(76), Bottom: it.Rect.Bottom}
+
+			bw := s(54)
+			if it.Badge != "" {
+				if it.Action == trayPopupActSwitchProfile {
+					bw = s(108)
+				} else if len(it.Badge) > 8 {
+					bw = s(72)
+				} else if len(it.Badge) > 6 {
+					bw = s(64)
+				}
+			}
+			labelRight := it.Rect.Right - s(10)
+			if it.Badge != "" {
+				labelRight = it.Rect.Right - bw - s(14)
+			}
+			labelRect := winRect{Left: it.Rect.Left + s(10), Top: it.Rect.Top, Right: labelRight, Bottom: it.Rect.Bottom}
 			drawTextBox(memDC, fontBody, it.Label, labelRect, txtCol, popupDTLeft|popupDTVCenter|popupDTSingleLine|popupDTEndEllipsis)
 
 			if it.Badge != "" {
@@ -1332,13 +1443,10 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 					bCol = pal.accent
 					bBg = pal.pillBg
 				}
-				bw := s(54)
-				if len(it.Badge) > 8 {
-					bw = s(68)
-				}
-				bRect := winRect{Left: it.Rect.Right - bw - s(8), Top: it.Rect.Top + s(6), Right: it.Rect.Right - s(8), Bottom: it.Rect.Bottom - s(6)}
+				bRect := winRect{Left: it.Rect.Right - bw - s(6), Top: it.Rect.Top + s(5), Right: it.Rect.Right - s(6), Bottom: it.Rect.Bottom - s(5)}
 				fillRoundBox(memDC, bRect, s(6), bBg, pal.cardBorder, 1)
-				drawTextBox(memDC, fontSmall, it.Badge, bRect, bCol, popupDTCenter|popupDTVCenter|popupDTSingleLine)
+				bTextRect := winRect{Left: bRect.Left + s(4), Top: bRect.Top, Right: bRect.Right - s(4), Bottom: bRect.Bottom}
+				drawTextBox(memDC, fontSmall, it.Badge, bTextRect, bCol, popupDTCenter|popupDTVCenter|popupDTSingleLine|popupDTEndEllipsis)
 			}
 		}
 
