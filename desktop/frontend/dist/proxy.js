@@ -427,7 +427,7 @@
       if (elevated) {
         const ok = await window.vpsladderModal({
           title: '确认开启 TUN 模式',
-          html: '<p>TUN 模式会创建虚拟网卡接管全机 TCP/UDP 流量，可能短暂影响正在运行的 VPN 或远程连接（已默认排除常见私网与 Radmin 网段）。</p><p class="dim">开启后将自动执行 6 秒双路连通性自检，若直连或代理异常将自动关闭回滚，避免断网。</p>',
+          html: '<p>TUN 模式会创建虚拟网卡接管全机 TCP/UDP 流量，可能短暂影响正在运行的 VPN 或远程连接（已默认排除常见私网与 Radmin 网段）。</p><p class="dim">开启后将自动执行最多 2 轮（约 12 秒）双路连通性自检，若直连或代理异常将自动关闭回滚并恢复原有系统代理，避免断网。</p>',
           buttons: [
             { label: '取消', value: false, ghost: true },
             { label: '开启 TUN', value: true, primary: true },
@@ -449,7 +449,7 @@
       if (msg.indexOf('NEED_ADMIN:') === 0 && window.vpsladderModal && a.RelaunchAsAdmin) {
         const go = await window.vpsladderModal({
           title: 'TUN 模式需要管理员权限',
-          html: '<p>TUN 模式会在 Windows 创建虚拟网卡（wintun）以接管游戏、终端与全部桌面软件流量，必须以管理员身份运行（可能短暂影响 VPN / 远程连接）。</p><p class="dim">点击下方按钮将通过系统 UAC 提权并重启 vpsladder，开启后会自动做 6 秒连通性自检并在异常时自动回滚。</p>',
+          html: '<p>TUN 模式会在 Windows 创建虚拟网卡（wintun）以接管游戏、终端与全部桌面软件流量，必须以管理员身份运行（可能短暂影响 VPN / 远程连接）。</p><p class="dim">点击下方按钮将通过系统 UAC 提权并重启 vpsladder，开启后会自动做最多 2 轮（约 12 秒）连通性自检并在异常时自动回滚。</p>',
           buttons: [
             { label: '取消', value: false, ghost: true },
             { label: '以管理员身份重启', value: true, primary: true },

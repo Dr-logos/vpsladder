@@ -19,6 +19,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"vpsladder/internal/core"
 	"vpsladder/internal/model"
 	"vpsladder/internal/qr"
 	"vpsladder/internal/service"
@@ -76,6 +77,16 @@ func (a *App) startup(ctx context.Context) {
 		aiEvent("warn", "tun_needs_admin", map[string]any{"tunModeSetting": true, "isAdmin": false})
 	}
 	a.cleanupStaleSystemProxy()
+	// R2：启动时清理上次强杀/崩溃遗留的临时测速目录（含 probe.json 凭据）
+	if mgr, err := core.New(""); err == nil {
+		if n, cErr := core.CleanupStaleProbeDirs(mgr.Dir()); n > 0 || cErr != nil {
+			fields := map[string]any{"cleaned": n}
+			if cErr != nil {
+				fields["error"] = cErr.Error()
+			}
+			aiEvent("info", "stale_probe_dirs_cleaned", fields)
+		}
+	}
 }
 
 // beforeClose 按设置处理关闭：默认收进托盘，也可直接退出。
@@ -91,9 +102,10 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	return true
 }
 
-// shutdown 在窗口关闭时停掉本地内核，避免留下孤儿进程。
+// shutdown 在窗口关闭时停掉本地内核与在途临时测速进程，避免留下孤儿进程。
 func (a *App) shutdown(_ context.Context) {
 	// 仅在系统代理确实由本程序接管时才还原，避免误关用户正在使用的其他代理软件
+	core.StopActiveProbe()
 	a.restoreSystemProxyIfOwned()
 	_, _ = a.StopProxy()
 }

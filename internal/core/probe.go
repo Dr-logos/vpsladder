@@ -18,6 +18,49 @@ import (
 	"vpsladder/internal/model"
 )
 
+var (
+	activeProbeMu  sync.Mutex
+	activeProbeCmd *exec.Cmd
+)
+
+// StopActiveProbe 在应用退出时立即终止正在运行中的临时测速内核进程（R2）。
+func StopActiveProbe() {
+	activeProbeMu.Lock()
+	cmd := activeProbeCmd
+	activeProbeMu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+// CleanupStaleProbeDirs 清理上次异常退出/强杀遗留在受保护数据目录下的 probe-* 临时目录（R2），
+// 防止包含节点凭据的 probe.json 长期滞留磁盘；返回成功清理的目录数与遇到的首个错误。
+func CleanupStaleProbeDirs(workRoot string) (int, error) {
+	entries, err := os.ReadDir(workRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	cleaned := 0
+	var firstErr error
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "probe-") {
+			continue
+		}
+		full := filepath.Join(workRoot, e.Name())
+		if err := removeTempDirWithRetry(full); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			cleaned++
+		}
+	}
+	return cleaned, firstErr
+}
+
 // ProbeTarget 是临时测速内核中的一个待测出站协议。
 type ProbeTarget struct {
 	Tag      string
@@ -223,7 +266,9 @@ func RunEphemeralProbe(ctx context.Context, exe, workRoot string, profs []model.
 	if err != nil {
 		return nil, fmt.Errorf("创建临时测速目录失败：%w", err)
 	}
-	defer removeTempDirWithRetry(tmpDir)
+	defer func() {
+		_ = removeTempDirWithRetry(tmpDir)
+	}()
 
 	cfgPath := filepath.Join(tmpDir, "probe.json")
 	if err := os.WriteFile(cfgPath, plan.Config, 0o600); err != nil {
@@ -239,6 +284,11 @@ func RunEphemeralProbe(ctx context.Context, exe, workRoot string, profs []model.
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动临时测速内核失败：%w", err)
 	}
+	releaseJob := attachKillOnCloseJob(cmd.Process.Pid)
+	activeProbeMu.Lock()
+	activeProbeCmd = cmd
+	activeProbeMu.Unlock()
+
 	done := make(chan error, 1)
 	go func() {
 		done <- cmd.Wait()
@@ -251,6 +301,12 @@ func RunEphemeralProbe(ctx context.Context, exe, workRoot string, profs []model.
 		case <-done:
 		case <-time.After(3 * time.Second):
 		}
+		releaseJob()
+		activeProbeMu.Lock()
+		if activeProbeCmd == cmd {
+			activeProbeCmd = nil
+		}
+		activeProbeMu.Unlock()
 	}()
 
 	cli := clash.NewWithSecret(apiPort, apiSecret)
@@ -332,13 +388,17 @@ func waitProbeAPI(ctx context.Context, cli *clash.Client, done <-chan error, tim
 	}
 }
 
-func removeTempDirWithRetry(dir string) {
+func removeTempDirWithRetry(dir string) error {
+	var lastErr error
 	for i := 0; i < 6; i++ {
 		if err := os.RemoveAll(dir); err == nil {
-			return
+			return nil
+		} else {
+			lastErr = err
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	return lastErr
 }
 
 type limitedBuffer struct {

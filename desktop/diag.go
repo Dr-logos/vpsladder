@@ -70,3 +70,15 @@ func writeHangStackDump(trigger string) string {
 	})
 	return outPath
 }
+
+// DumpDiagnosticStack 供排障按需导出脱敏 goroutine 栈到 <数据目录>/logs/hang-stack.txt（G4）。
+func (a *App) DumpDiagnosticStack() (string, error) {
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	p := writeHangStackDump("manual_request")
+	if p == "" {
+		return "", fmt.Errorf("写出诊断栈文件失败")
+	}
+	return p, nil
+}

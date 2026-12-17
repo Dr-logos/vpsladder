@@ -302,9 +302,9 @@ func collectTunNetworkDiag() map[string]any {
 
 // rollbackTunState 将持久化配置与运行态的 TUN 开关强制回滚为 false。
 func (a *App) rollbackTunState(reason string) {
-	s := a.readSettings()
-	s.TunMode = false
-	_ = a.writeSettings(s)
+	_ = a.updateSettings(func(s *settings) {
+		s.TunMode = false
+	})
 	proxyMu.Lock()
 	activeTunMode = false
 	proxyErr = reason

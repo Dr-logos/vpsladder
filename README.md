@@ -264,7 +264,7 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 | 场景 | 访问端点 | 触发时机与目的 |
 |---|---|---|
 | 本地代理内置 DNS | `https://1.1.1.1`（Cloudflare DoH，经代理）、`223.5.5.5:53`（阿里公共 DNS，智能分流国内域名直连） | 运行本地代理期间自动解析域名 |
-| 连通性与出口自检 | `www.cloudflare.com/cdn-cgi/trace`、`www.google.com/generate_204`、`cp.cloudflare.com/generate_204`、`connect.rom.miui.com/generate_204`、`www.baidu.com` | 界面自检、测延迟、开启 TUN 模式后的 6 秒双路连通性守护 |
+| 连通性与出口自检 | `www.cloudflare.com/cdn-cgi/trace`、`www.google.com/generate_204`、`cp.cloudflare.com/generate_204`、`connect.rom.miui.com/generate_204`、`www.baidu.com` | 界面自检、测延迟、开启 TUN 模式后的最多 2 轮（约 12 秒）双路连通性守护 |
 | 部署期公网 IP 探测（VPS 侧） | `api.ipify.org`、`ifconfig.me/ip`、`ip.sb`、`api64.ipify.org` | 部署或只读体检时在 VPS 上探测公网 IPv4/IPv6 与 NAT |
 | 部署期 REALITY 目标实测（VPS 侧） | `gateway.icloud.com`、`www.apple.com`、`www.microsoft.com`、`www.cloudflare.com`、`www.lovelive-anime.jp`、`dl.google.com` | 未手动指定 SNI 时在 VPS 上探测可用的 TLS 1.3 + HTTP/2 伪装目标 |
 | 部署期内核与依赖安装 | `https://github.com/SagerNet/sing-box/releases/download/v1.14.9/...`（强制核对 `internal/apply/apply.go` 内置官方 SHA-256）、VPS 系统自带包管理器镜像源 | 远端缺少 `sing-box` 或基础工具时按需下载安装 |

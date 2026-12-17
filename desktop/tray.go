@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"os"
@@ -42,13 +43,23 @@ var (
 	trayToggleBusy    atomic.Bool
 	traySysProxyBusy  atomic.Bool
 	trayAutostartBusy atomic.Bool
+	trayRefreshBusy   atomic.Bool
 	trayQuitting      atomic.Bool
+
+	trayLoopHeartbeat atomic.Int64 // UnixNano，独立心跳看门狗检测托盘事件循环失活（G4）
 
 	trayRefreshCh = make(chan struct{}, 1)
 
 	trayCacheMu   sync.Mutex
 	trayLastView  trayViewState
 	trayHasCached bool
+
+	// 以下钩子仅用于单元测试模拟主线程阻塞退出与超时兜底（G1）。
+	trayQuitRuntimeFn = func(ctx context.Context) { runtime.Quit(ctx) }
+	trayQuitSystrayFn = func() { systray.Quit() }
+	trayQuitExitFn    = os.Exit
+	trayQuitTimeout   = 4 * time.Second
+	trayForceStopWait = 1500 * time.Millisecond
 )
 
 // startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
@@ -96,12 +107,14 @@ func (a *App) onTrayReady() {
 	trayHasCached = true
 	trayCacheMu.Unlock()
 
+	trayLoopHeartbeat.Store(time.Now().UnixNano())
 	go a.trayLoop()
+	go a.runTrayHeartbeatMonitor(10*time.Second, 25*time.Second)
 }
 
 const (
 	trayActionCooldown  = 1500 * time.Millisecond
-	trayRefreshInterval = 2 * time.Second
+	trayRefreshInterval = 3 * time.Second
 )
 
 func trayCooldownAllow(last, now time.Time, cooldown time.Duration) bool {
@@ -115,8 +128,8 @@ func requestTrayRefresh() {
 	}
 }
 
-// trayLoop 仅做非阻塞事件分发与节流差量刷新（H2/H3/H4），绝不在此 goroutine 同步执行
-// WindowShow、StartProxy（可能含 12s TUN 自检）、Disconnect 或注册表写操作。
+// trayLoop 仅做纯非阻塞事件分发（H2/G2）：所有菜单回调与定时刷新均派发到独立单飞 goroutine，
+// 绝不在此 goroutine 内等待 proxyMu、proxyOpMu、注册表或 Wails 主线程。
 func (a *App) trayLoop() {
 	ticker := time.NewTicker(trayRefreshInterval)
 	defer ticker.Stop()
@@ -126,6 +139,7 @@ func (a *App) trayLoop() {
 		lastAutostart time.Time
 	)
 	for {
+		trayLoopHeartbeat.Store(time.Now().UnixNano())
 		select {
 		case <-tray.show.ClickedCh:
 			a.trayShowWindowAsync()
@@ -154,9 +168,27 @@ func (a *App) trayLoop() {
 			a.trayQuitAsync()
 			return
 		case <-trayRefreshCh:
-			a.trayRefresh()
+			a.trayRefreshAsync()
 		case <-ticker.C:
-			a.trayRefresh()
+			a.trayRefreshAsync()
+		}
+	}
+}
+
+// runTrayHeartbeatMonitor 独立监测 trayLoop 心跳（G4）：即使未点击菜单，若托盘循环停滞超阈值则自动留栈。
+func (a *App) runTrayHeartbeatMonitor(checkInterval, stallThreshold time.Duration) {
+	t := time.NewTicker(checkInterval)
+	defer t.Stop()
+	for range t.C {
+		if trayQuitting.Load() {
+			return
+		}
+		last := trayLoopHeartbeat.Load()
+		if last == 0 {
+			continue
+		}
+		if time.Since(time.Unix(0, last)) > stallThreshold {
+			writeHangStackDump("tray_loop_heartbeat_stalled")
 		}
 	}
 }
@@ -214,23 +246,52 @@ func (a *App) trayToggleAutostartAsync() {
 	}()
 }
 
+func (a *App) trayRefreshAsync() {
+	if !trayRefreshBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer trayRefreshBusy.Store(false)
+		a.trayRefresh()
+	}()
+}
+
+// trayQuitAsync 安全退出（G1 修复）：先启动独立超时看门狗再异步调用 runtime.Quit，
+// 即使主线程/WebView2 卡死或锁被长期持有，看门狗仍会在 trayQuitTimeout 后自动留栈、带超时清理并强制退出。
 func (a *App) trayQuitAsync() {
 	if !trayQuitting.CompareAndSwap(false, true) {
 		return
 	}
 	a.quitting = true
+
+	// 1. 先起独立计时看门狗，从点击退出的瞬间开始计时（不依赖 runtime.Quit 是否返回）
 	go func() {
-		if a.ctx != nil {
-			runtime.Quit(a.ctx)
-		}
-		// 若主窗口/WebView2 线程卡死导致 runtime.Quit 无法退出，4 秒后留栈并强制安全停代理退出
-		time.Sleep(4 * time.Second)
+		time.Sleep(trayQuitTimeout)
 		writeHangStackDump("tray_quit_timeout")
-		a.restoreSystemProxyIfOwned()
-		_, _ = a.StopProxy()
-		os.Exit(0)
+		cleanDone := make(chan struct{})
+		go func() {
+			defer close(cleanDone)
+			a.restoreSystemProxyIfOwned()
+			_, _ = a.StopProxy()
+		}()
+		select {
+		case <-cleanDone:
+		case <-time.After(trayForceStopWait):
+		}
+		trayQuitExitFn(0)
 	}()
-	systray.Quit()
+
+	// 2. 异步通知 Wails 主循环退出（即使主线程卡死也不阻塞本函数）
+	if a.ctx != nil {
+		ctx := a.ctx
+		go func() {
+			defer func() { _ = recover() }()
+			trayQuitRuntimeFn(ctx)
+		}()
+	}
+
+	// 3. 立即退出 systray 消息泵
+	trayQuitSystrayFn()
 }
 
 func (a *App) trayToggleProxy() {

@@ -209,3 +209,40 @@ func TestRunEphemeralProbeStartsCleansUpAndNoMixedPort(t *testing.T) {
 		}
 	}
 }
+
+// TestCleanupStaleProbeDirsRemovesOnlyProbePrefixes 验证 R2 启动遗留清理：
+// 仅删除遗留的 probe-* 目录（含 probe.json 凭据），绝不误删 rules/ 或 client.json。
+func TestCleanupStaleProbeDirsRemovesOnlyProbePrefixes(t *testing.T) {
+	root := t.TempDir()
+	for _, sub := range []string{"probe-stale-1", "probe-stale-2"} {
+		d := filepath.Join(root, sub)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "probe.json"), []byte(`{"secret":"dummy"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepDir := filepath.Join(root, "rules")
+	if err := os.MkdirAll(keepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(root, "client.json")
+	if err := os.WriteFile(keepFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned, err := CleanupStaleProbeDirs(root)
+	if err != nil {
+		t.Fatalf("CleanupStaleProbeDirs: %v", err)
+	}
+	if cleaned != 2 {
+		t.Fatalf("期望清理 2 个遗留 probe-* 目录，实际 %d", cleaned)
+	}
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("rules 目录不应被误删: %v", err)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("client.json 不应被误删: %v", err)
+	}
+}

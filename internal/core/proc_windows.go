@@ -62,3 +62,39 @@ func isSingBoxProcess(pid int) bool {
 
 // CoreProcessAlive 报告 pid 对应的进程是否确为 sing-box.exe（供 AI 状态接口使用）。
 func CoreProcessAlive(pid int) bool { return isSingBoxProcess(pid) }
+
+// attachKillOnCloseJob 将临时测速子进程绑定到带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Windows Job Object（R2）：
+// 即使主程序被任务管理器强杀或崩溃，操作系统内核关闭句柄时也会自动终止临时 sing-box.exe，杜绝孤儿进程残留。
+func attachKillOnCloseJob(pid int) func() {
+	if pid <= 0 {
+		return func() {}
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return func() {}
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return func() {}
+	}
+	hProc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return func() {}
+	}
+	defer windows.CloseHandle(hProc)
+	if err := windows.AssignProcessToJobObject(job, hProc); err != nil {
+		_ = windows.CloseHandle(job)
+		return func() {}
+	}
+	return func() {
+		_ = windows.CloseHandle(job)
+	}
+}

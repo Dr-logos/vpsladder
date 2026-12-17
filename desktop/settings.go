@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"vpsladder/internal/core"
 	"vpsladder/internal/model"
@@ -16,13 +17,17 @@ const (
 	closeQuit   = "quit"
 )
 
+// settingsMu 串行化 settings.json 的读-改-写，防止异步协议自动回退与用户操作并发覆盖字段（R7）。
+var settingsMu sync.Mutex
+
 type settings struct {
-	CloseAction  string            `json:"closeAction"`            // tray | quit
-	RouteMode    string            `json:"routeMode"`              // rule（默认智能分流）| global（全局代理）
-	TunMode      bool              `json:"tunMode"`                // TUN 虚拟网卡模式（需管理员）
-	LastProfile  string            `json:"lastProfile,omitempty"`  // 上次启动使用的节点名（UX-07）
-	Protocols    map[string]string `json:"protocols,omitempty"`    // 按节点保存首选协议：profileName -> "reality" | "hy2"
-	LastProtocol string            `json:"lastProtocol,omitempty"` // 全局兜底协议偏好
+	CloseAction             string            `json:"closeAction"`                       // tray | quit
+	RouteMode               string            `json:"routeMode"`                         // rule（默认智能分流）| global（全局代理）
+	TunMode                 bool              `json:"tunMode"`                           // TUN 虚拟网卡模式（需管理员）
+	RestoreSysProxyOnTunOff bool              `json:"restoreSysProxyOnTunOff,omitempty"` // R1：开启 TUN 前是否由本程序接管系统代理，关闭/回滚 TUN 后对称恢复
+	LastProfile             string            `json:"lastProfile,omitempty"`             // 上次启动使用的节点名（UX-07）
+	Protocols               map[string]string `json:"protocols,omitempty"`               // 按节点保存首选协议：profileName -> "reality" | "hy2"
+	LastProtocol            string            `json:"lastProtocol,omitempty"`            // 全局兜底协议偏好
 }
 
 func (a *App) settingsPath() (string, error) {
@@ -33,7 +38,7 @@ func (a *App) settingsPath() (string, error) {
 	return filepath.Join(svc.Store.Root, "settings.json"), nil
 }
 
-func (a *App) readSettings() settings {
+func (a *App) readSettingsUnlocked() settings {
 	s := settings{
 		CloseAction: closeToTray,
 		RouteMode:   core.RouteModeRule,
@@ -54,7 +59,7 @@ func (a *App) readSettings() settings {
 	return s
 }
 
-func (a *App) writeSettings(s settings) error {
+func (a *App) writeSettingsUnlocked(s settings) error {
 	s.RouteMode = core.NormalizeRouteMode(s.RouteMode)
 	path, err := a.settingsPath()
 	if err != nil {
@@ -64,7 +69,36 @@ func (a *App) writeSettings(s settings) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, body, 0o600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, body, 0o600)
+	}
+	return nil
+}
+
+func (a *App) readSettings() settings {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return a.readSettingsUnlocked()
+}
+
+func (a *App) writeSettings(s settings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return a.writeSettingsUnlocked(s)
+}
+
+// updateSettings 在 settingsMu 互斥锁下执行原子读-改-写（R7）。
+func (a *App) updateSettings(mut func(*settings)) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	s := a.readSettingsUnlocked()
+	mut(&s)
+	return a.writeSettingsUnlocked(s)
 }
 
 // CloseAction 返回关闭窗口时的行为：tray（默认）或 quit。
@@ -75,9 +109,9 @@ func (a *App) SetCloseAction(action string) error {
 	if action != closeQuit {
 		action = closeToTray
 	}
-	s := a.readSettings()
-	s.CloseAction = action
-	return a.writeSettings(s)
+	return a.updateSettings(func(s *settings) {
+		s.CloseAction = action
+	})
 }
 
 // RouteMode 返回当前保存的分流模式（rule / global）。
@@ -132,16 +166,20 @@ func (a *App) saveProfileProtocol(profName, proto string) error {
 	if !validProtocol(proto) {
 		return fmt.Errorf("未知协议 %q", proto)
 	}
-	s := a.readSettings()
-	if s.Protocols == nil {
-		s.Protocols = make(map[string]string)
-	}
-	changed := s.LastProtocol != proto
-	s.LastProtocol = proto
-	if profName != "" && s.Protocols[profName] != proto {
-		s.Protocols[profName] = proto
-		changed = true
-	}
+	var changed bool
+	err := a.updateSettings(func(s *settings) {
+		if s.Protocols == nil {
+			s.Protocols = make(map[string]string)
+		}
+		if s.LastProtocol != proto {
+			s.LastProtocol = proto
+			changed = true
+		}
+		if profName != "" && s.Protocols[profName] != proto {
+			s.Protocols[profName] = proto
+			changed = true
+		}
+	})
 	proxyMu.Lock()
 	if savedProtocols == nil {
 		savedProtocols = make(map[string]string)
@@ -154,7 +192,7 @@ func (a *App) saveProfileProtocol(profName, proto string) error {
 	if !changed {
 		return nil
 	}
-	return a.writeSettings(s)
+	return err
 }
 
 // SetProfileProtocol 设置指定节点的首选协议并持久化：
@@ -206,12 +244,9 @@ func (a *App) saveLastProfile(name string) {
 	proxyMu.Lock()
 	lastProfile = name
 	proxyMu.Unlock()
-	s := a.readSettings()
-	if s.LastProfile == name {
-		return
-	}
-	s.LastProfile = name
-	_ = a.writeSettings(s)
+	_ = a.updateSettings(func(s *settings) {
+		s.LastProfile = name
+	})
 }
 
 // preferredProfileName 按「当前运行节点 → 上次使用节点 → 列表首个节点」选择默认目标节点。

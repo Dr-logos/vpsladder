@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,9 +34,9 @@ func TestTrayThreadSafetyAndAsyncGuards(t *testing.T) {
 		t.Fatal("缺少 trayLoop")
 	}
 	loopBlock := src[loopIdx : loopIdx+1200]
-	for _, blocking := range []string{"runtime.WindowShow(", "a.trayToggleProxy()", "a.trayToggleSysProxy()", "a.trayToggleAutostart()"} {
+	for _, blocking := range []string{"runtime.WindowShow(", "a.trayToggleProxy()", "a.trayToggleSysProxy()", "a.trayToggleAutostart()", "a.trayRefresh()"} {
 		if strings.Contains(loopBlock, blocking) {
-			t.Errorf("H2 trayLoop 不应同步阻塞调用 %s，应改用异步方法", blocking)
+			t.Errorf("H2/G2 trayLoop 不应同步阻塞调用 %s，应改用异步方法", blocking)
 		}
 	}
 	if !strings.Contains(src, "trayLastView") || !strings.Contains(src, "prev.statusTitle != next.statusTitle") {
@@ -99,4 +100,96 @@ func TestTestMainIsolatesVPSLADDERHome(t *testing.T) {
 	if got == "" || !strings.Contains(strings.ToLower(got), "vpsladder-desktop-test-") {
 		t.Fatalf("TestMain 未正确隔离 VPSLADDER_HOME，实际 %q", got)
 	}
+}
+
+// TestTrayQuitWatchdogFiresWhenRuntimeQuitBlocks 行为级回归 G1：
+// 即使 runtime.Quit(a.ctx) 因主线程/WebView2 卡死而永久阻塞，独立看门狗也必须按时留栈并调用退出函数。
+func TestTrayQuitWatchdogFiresWhenRuntimeQuitBlocks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origRuntimeQuit := trayQuitRuntimeFn
+	origSystrayQuit := trayQuitSystrayFn
+	origExit := trayQuitExitFn
+	origTimeout := trayQuitTimeout
+	origForceWait := trayForceStopWait
+	t.Cleanup(func() {
+		trayQuitRuntimeFn = origRuntimeQuit
+		trayQuitSystrayFn = origSystrayQuit
+		trayQuitExitFn = origExit
+		trayQuitTimeout = origTimeout
+		trayForceStopWait = origForceWait
+		trayQuitting.Store(false)
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	exitCh := make(chan int, 1)
+	systrayQuitCalled := false
+
+	trayQuitRuntimeFn = func(_ context.Context) { <-blockCh } // 模拟主线程永久卡死
+	trayQuitSystrayFn = func() { systrayQuitCalled = true }
+	trayQuitExitFn = func(code int) { exitCh <- code }
+	trayQuitTimeout = 40 * time.Millisecond
+	trayForceStopWait = 30 * time.Millisecond
+
+	app := NewApp()
+	app.ctx = context.Background()
+	app.trayQuitAsync()
+
+	if !systrayQuitCalled {
+		t.Fatal("G1 trayQuitAsync 应立即调用 systray.Quit，不被 runtime.Quit 阻塞")
+	}
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Fatalf("期望退出码 0，实际 %d", code)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("G1 主线程卡死时独立退出看门狗未按时触发强制退出")
+	}
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	body, err := os.ReadFile(dumpPath)
+	if err != nil || !strings.Contains(string(body), "tray_quit_timeout") {
+		t.Fatalf("G1 退出看门狗未写出 tray_quit_timeout 栈转储: err=%v", err)
+	}
+}
+
+// TestTrayHeartbeatMonitorDetectsStall 行为级回归 G4：
+// 当 trayLoop 心跳停止更新超过阈值时，无需用户点击菜单即可自动转储 goroutine 栈。
+func TestTrayHeartbeatMonitorDetectsStall(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origHB := trayLoopHeartbeat.Load()
+	t.Cleanup(func() {
+		trayQuitting.Store(true)
+		trayLoopHeartbeat.Store(origHB)
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+	trayLoopHeartbeat.Store(time.Now().Add(-1 * time.Minute).UnixNano())
+
+	app := NewApp()
+	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 50*time.Millisecond)
+
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_loop_heartbeat_stalled") {
+			trayQuitting.Store(true)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	trayQuitting.Store(true)
+	t.Fatal("G4 心跳停滞后未自动写出 tray_loop_heartbeat_stalled 栈转储")
 }
