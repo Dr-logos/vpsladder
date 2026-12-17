@@ -1,9 +1,36 @@
 # vpsladder
 
-输入 **地址 / 名称 / 密钥 / 端口** 四个字段，把一台刚买来的 VPS（RackNerd 这类）自动变成可用的梯子：
-远端装 sing-box，起 **VLESS-REALITY（TCP/443）+ Hysteria2（UDP/443）**，本机直接给出可导入的链接和客户端配置。
+[![Release](https://img.shields.io/github/v/release/Dr-logos/vpsladder?label=release)](https://github.com/Dr-logos/vpsladder/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Dr-logos/vpsladder/total)](https://github.com/Dr-logos/vpsladder/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Dr-logos/vpsladder/ci.yml?branch=main&label=CI)](https://github.com/Dr-logos/vpsladder/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/Dr-logos/vpsladder)](LICENSE)
+[![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/Dr-logos/vpsladder/releases/latest)
 
-不需要域名、不需要申请证书、不需要手写 JSON。桌面版和命令行共用同一个内核。
+**简体中文** | [English](README.en.md)
+
+**用 Windows 桌面端或命令行，一键把 systemd Linux VPS 部署为 VLESS-REALITY + Hysteria2（sing-box）节点并直接连接使用。**
+只需填写 **地址 / 名称 / SSH 密钥或密码 / 端口** 四个字段——无需域名、无需申请证书、无需手写 JSON；内置本地代理与 TUN、无代理全节点测速、独立凭据受控分享，并以 MIT 开源发布（附 GitHub Actions 干净构建、SBOM 与 SLSA Build Level 2 溯源证明）。
+
+**[下载最新版（Windows x64 免安装）](https://github.com/Dr-logos/vpsladder/releases/latest)** ·
+[3 步导入朋友链接](#桌面版) ·
+[自建一键部署](#桌面版) ·
+[命令行](#命令行) ·
+[与面板/脚本的对比](#它和现成脚本有什么不同) ·
+[常见问题](#常见问题-faq) ·
+[安全设计](docs/SECURITY.md)
+
+<details>
+<summary>下载完整性与供应链溯源校验（SHA-256 + SLSA Build Level 2）</summary>
+
+```powershell
+# 1. 核对压缩包 SHA-256（与 Release 页 SHA256SUMS.txt 比对）
+Get-FileHash .\vpsladder-*-windows-amd64.zip -Algorithm SHA256
+
+# 2. 使用 GitHub CLI 校验 SLSA Build Level 2 构建筑造证明（可选）
+gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
+```
+
+</details>
 
 ![主界面](docs/screenshot-main.png)
 
@@ -223,15 +250,15 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 
 ## 它和现成脚本有什么不同
 
-| | 一键脚本（mack-a / fscarmen 等） | vpsladder |
-| --- | --- | --- |
-| 交互 | 菜单式，要登上去敲 | 本机四个字段，零登录 |
-| 幂等 | 多数重跑即覆盖 | 先 `sing-box check` 再备份、原子替换，起不来自动回滚 |
-| 凭据 | 部分脚本从固定 seed 派生（可预测） | `crypto/rand` 生成 UUID / X25519 密钥对 / shortId / 口令 |
-| 主机校验 | 普遍 `InsecureIgnoreHostKey` | 首次记录指纹，变化即中止 |
-| 端口冲突 | 需手动改 | 探测 443 占用后自动回退 |
-| REALITY 目标 | 写死 | 在 VPS 上实测 TLS1.3 + HTTP/2 可达后再定 |
-| 下载失败 | 直接失败 | 远端装不上时，本机下载对应架构二进制再上传 |
+| 维度 | Shell 一键脚本 | Web 面板（如 3x-ui / s-ui） | **vpsladder** |
+| --- | --- | --- | --- |
+| 运行位置与交互 | 需 SSH 登录服务器敲菜单 | 需在 VPS 常驻 Web 面板并暴露/反代管理端口 | **Windows 本机桌面端 / CLI 编排**，4 个字段零登录，远端零常驻面板 |
+| 客户端集成 | 仅出链接，需另装第三方客户端 | 仅出链接/订阅，需另装第三方客户端 | **内置 sing-box 本地代理、系统代理、TUN 与无代理全节点测速**；朋友 3 步导入即用 |
+| 多人分享控制 | 多为共享同一主凭据，难单独吊销 | 依赖面板常驻进程与数据库 | **独立凭据 + 独立端口（`20000–20099`）**、`nftables/iptables` 配额/到期与即时防火墙暂停，不重启主节点 |
+| 幂等与防破坏 | 多数重跑直接覆盖 | 面板升级或误改可能影响全节点 | 先 `sing-box check` 再备份、原子替换，失败自动回滚；独立 `/etc/vpsladder` 共存不碰现有服务 |
+| 凭据与主机安全 | 部分脚本固定 seed 或跳过主机校验 | 需额外保护面板口令与 Web 攻击面 | `crypto/rand` 随机凭据 + **SSH TOFU 主机指纹校验** + 本机 **Windows DPAPI** 加密 |
+| 端口与目标探测 | 端口冲突常需手动调整 | 需手动规划端口与 SNI | 自动探测 443 占用并回退；在 VPS 侧实测 TLS 1.3 + HTTP/2 可达后再选 REALITY 目标 |
+| 供应链透明 | 多数 `curl \| bash` 在线拉取 | 二进制与依赖来源分散 | MIT 开源、GitHub Actions 干净构建、**SHA-256 + SBOM + SLSA Build Level 2 溯源证明**、零遥测 |
 
 实现思路参考了 [`FengZi1221/proxy-installer`](https://github.com/FengZi1221/proxy-installer)（MIT）的远程部署流程、[`XTLS/Xray-install`](https://github.com/XTLS/Xray-install) 的二进制安装方式，以及 [`0verme/ssh-proxy-node-deployer`](https://github.com/0verme/ssh-proxy-node-deployer) 的验收口径（REALITY 目标必须在服务端实测）。代码为本项目独立实现。
 
@@ -296,6 +323,29 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 | `远端没有 systemd` | 极简容器或 Alpine，本工具依赖 systemd |
 | `远端当前用户不是 root` | 换 root，或在高级选项里填有写权限的用户 |
 | `配置未通过 sing-box check` | 配置没被覆盖，旧配置仍在跑，看日志里打印的 check 输出 |
+
+## 常见问题 (FAQ)
+
+- **需要域名或 SSL 证书吗？**
+  不需要。VLESS-REALITY 直接复用在 VPS 上实测通过的真实 TLS 1.3 目标站点；Hysteria2 使用自动生成的自签证书并强制启用 **SPKI / DER 证书固定（Certificate Pinning）**，无需购买域名或续签证书。
+- **会覆盖服务器上已有的 `sing-box`、`nginx` 或 `xray` 吗？**
+  不会。默认采用独立隔离布局（`/etc/vpsladder/config.json`、`vpsladder-sing-box.service`、`/usr/local/bin/vpsladder-sing-box`），部署前会检测监听端口并自动避开已占用的 `443` 等端口，不修改系统 APT 源或其他服务。
+- **支持哪些 VPS 系统与本机环境？**
+  本机需要 Windows 10/11 x64（含 WebView2 Runtime）；远端 VPS 需要带 `systemd` 的 Linux（Debian / Ubuntu / CentOS / Rocky / Alma / Arch / openSUSE 等，支持 `amd64`、`arm64` 等架构）。不支持 Alpine、OpenWrt 或无 systemd 的容器。
+- **本机保存的 SSH 密码和私钥安全吗？**
+  Windows 下 `profile.json` 中的 SSH 密码、私钥内容、私钥口令以及服务端 REALITY 私钥和 Hysteria2 口令均通过系统 **DPAPI**（当前用户作用域）加密存储，且数据目录自动收紧 NTFS ACL 为当前用户 / `SYSTEM` / `Administrators`；配置导出 zip 强制排除 `profile.json`。详见 [docs/SECURITY.md](docs/SECURITY.md)。
+- **怎么给朋友分享节点而不泄露自己的主凭据？**
+  在自建节点的「分享管理」或命令行 `ladder shares <节点> new` 中为每位朋友创建**独立凭据与独立端口**的受控分享，可设置流量配额与有效期，随时通过防火墙即时暂停或彻底吊销，且不会中断主节点连接。朋友只需解压官方发行包，3 步导入链接即可使用。
+- **换一台电脑怎么接管已部署的 VPS？**
+  无需重新部署。在新电脑的「新建节点 → 挂接已有节点」或运行 `ladder attach -host <IP> -secret <密钥>` 即可只读同步远端受管配置；多设备发生配置变更时写操作会自动防漂移拦截并提示一键「刷新挂接」。
+- **为什么双击 `vpsladder-gui.exe` 时 Windows SmartScreen 会弹出未知发布者提示？**
+  当前开源发行版尚未购置商业 Authenticode 代码签名证书，这是 Windows 对未签名开源程序的默认拦截。请先从 [GitHub Releases](https://github.com/Dr-logos/vpsladder/releases/latest) 下载，按上方命令核对 `SHA256SUMS.txt` 与 SLSA 构建证明无误后再放行。
+- **不启动本地代理也能测所有节点延迟吗？**
+  可以。点击左侧节点栏顶部 `⏱` 按钮（或右侧「测延迟」）会拉起一次性无入站临时测速内核，并发测量全部节点的 `Hysteria2` 与 `VLESS-REALITY` 延迟后立即清理退出，绝不触碰正式代理、系统代理或 TUN 状态。
+- **如何彻底卸载？**
+  在桌面版节点菜单点「卸载」或命令行执行 `ladder uninstall <名称> -purge`，可清理远端服务、配置、定时守护与本地档案；若仅需移除挂接机的本地档案，使用「断开挂接（`ladder detach`）」即可，绝不触碰远端服务器。
+- **有订阅服务器或跨平台桌面端吗？**
+  本项目定位为轻量、零常驻面板的个人自建工具，不包含订阅服务器；桌面端当前支持 Windows 10/11 x64，同时导出标准 `vless://`、`hysteria2://`、`mihomo.yaml`、`sing-box-client.json` 与二维码，可在任意平台的兼容客户端直接使用。
 
 ## 已知限制
 
@@ -431,6 +481,10 @@ ladder.exe ai logs -n 100   # 最近内核日志 + 事件日志
 - 本项目不提供任何代理服务、订阅或服务器；`vpsladder` 自身不收集、不上传任何用户数据，不含遥测（第三方运行环境与功能性网络端点说明见上文及 [docs/SECURITY.md](docs/SECURITY.md)）。
 
 完整声明见 [DISCLAIMER.md](DISCLAIMER.md)。
+
+---
+
+如果 `vpsladder` 帮你节省了部署与维护时间，欢迎给项目点个 **Star**；遇到问题、适配建议或功能反馈，欢迎直接在 [GitHub Issues](https://github.com/Dr-logos/vpsladder/issues) 中提交（提交前请务必移除真实服务器 IP、SSH 凭据与分享链接）。
 
 ## 许可
 

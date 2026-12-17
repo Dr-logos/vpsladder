@@ -1,0 +1,37 @@
+name: Bug report / 问题反馈
+description: Report a bug or deployment/runtime issue (do NOT include real VPS IPs, SSH keys, passwords, or share links).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy notice / 隐私提醒**：提交前请务必隐去真实 VPS IP、SSH 密码/私钥、UUID、Hysteria2 密码与分享链接。
+  - type: input
+    id: version
+    attributes:
+      label: vpsladder version / 版本号
+      placeholder: e.g. v1.6.13 (from `ladder version` or window footer)
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Local Windows & Remote VPS OS / 本机与远端环境
+      placeholder: e.g. Windows 11 23H2 x64 + Debian 12 amd64 (systemd)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized error message or logs / 脱敏后的报错或事件日志
+      description: You can copy sanitized output from `ladder ai status` or `events.jsonl` (remove any real IPs/domains first).
+      render: text

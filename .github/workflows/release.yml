@@ -132,6 +132,8 @@ jobs:
           $notes = @(
             "## vpsladder $env:GITHUB_REF_NAME"
             ""
+            "**English:** Portable Windows 10/11 x64 GUI & CLI for deploying and managing VLESS-REALITY + Hysteria2 (`sing-box`) VPS nodes over SSH — no domain, no certificate, built-in local proxy/TUN, controlled sharing, zero telemetry. Verify SHA-256 and SLSA Build Level 2 attestation before running (`gh attestation verify vpsladder-$ver-windows-amd64.zip --repo Dr-logos/vpsladder`)."
+            ""
             "### 下载与完整性校验"
             "本发行包为统一官方版本（自建部署与导入朋友分享链接均使用同一压缩包）："
             ""

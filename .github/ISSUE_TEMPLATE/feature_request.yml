@@ -1,0 +1,18 @@
+name: Feature request / 功能建议
+description: Suggest an enhancement, VPS OS/provider improvement, or workflow idea.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / 使用场景与痛点
+      placeholder: Describe what problem you are trying to solve...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案
+      placeholder: Describe how you would like it to work (GUI / CLI)...
+    validations:
+      required: true
