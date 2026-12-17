@@ -183,18 +183,25 @@ func TestTrayHeartbeatMonitorDetectsStall(t *testing.T) {
 	trayLoopHeartbeat.Store(time.Now().Add(-1 * time.Minute).UnixNano())
 
 	app := NewApp()
-	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	monDone := make(chan struct{})
+	go func() {
+		defer close(monDone)
+		app.runTrayHeartbeatMonitor(ctx, 15*time.Millisecond, 50*time.Millisecond)
+	}()
+	defer func() {
+		cancel()
+		<-monDone
+	}()
 
 	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_loop_heartbeat_stalled") {
-			trayQuitting.Store(true)
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	trayQuitting.Store(true)
 	t.Fatal("G4 心跳停滞后未自动写出 tray_loop_heartbeat_stalled 栈转储")
 }
 
@@ -230,18 +237,25 @@ func TestTrayHeartbeatMonitorDetectsNativePumpUnresponsive(t *testing.T) {
 	}
 
 	app := NewApp()
-	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 10*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	monDone := make(chan struct{})
+	go func() {
+		defer close(monDone)
+		app.runTrayHeartbeatMonitor(ctx, 15*time.Millisecond, 10*time.Second)
+	}()
+	defer func() {
+		cancel()
+		<-monDone
+	}()
 
 	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_native_pump_unresponsive") {
-			trayQuitting.Store(true)
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	trayQuitting.Store(true)
 	t.Fatal("G4-残 原生托盘消息泵无响应时未自动写出 tray_native_pump_unresponsive 栈转储")
 }
 
@@ -317,17 +331,24 @@ func TestTrayHeartbeatMonitorSkipsNativeProbeWhenMenuOpen(t *testing.T) {
 	}
 
 	app := NewApp()
-	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 10*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	monDone := make(chan struct{})
+	go func() {
+		defer close(monDone)
+		app.runTrayHeartbeatMonitor(ctx, 15*time.Millisecond, 10*time.Second)
+	}()
+	defer func() {
+		cancel()
+		<-monDone
+	}()
 
 	// 1. 菜单展开期间连续经历多个监控周期：绝不调用原生探活，绝不产生误报栈转储
 	time.Sleep(80 * time.Millisecond)
 	if got := probeCalls.Load(); got != 0 {
-		trayQuitting.Store(true)
 		t.Fatalf("O2 菜单展开期间应跳过原生消息泵探活，实际调用 %d 次", got)
 	}
 	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
 	if _, err := os.Stat(dumpPath); err == nil {
-		trayQuitting.Store(true)
 		t.Fatal("O2 菜单展开期间不应误写 hang-stack.txt")
 	}
 
@@ -336,11 +357,122 @@ func TestTrayHeartbeatMonitorSkipsNativeProbeWhenMenuOpen(t *testing.T) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_native_pump_unresponsive") {
-			trayQuitting.Store(true)
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	trayQuitting.Store(true)
 	t.Fatal("O2 菜单关闭后未恢复原生探活并写出 tray_native_pump_unresponsive 栈转储")
+}
+
+// TestI2TrayHeartbeatMonitorProbesAfterMenuOpenGraceExpires 行为级回归 I2：
+// 若托盘菜单长时间持续处于展开态（模拟菜单模态期间原生消息泵真实卡死）超过 trayMenuOpenGrace，
+// 监控器仍必须恢复原生探活并写出 tray_native_pump_unresponsive 栈转储，避免无限跳过漏报。
+func TestI2TrayHeartbeatMonitorProbesAfterMenuOpenGraceExpires(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origHB := trayLoopHeartbeat.Load()
+	origProbe := probeNativeTrayPumpFn
+	origMenuOpen := trayMenuOpenFn
+	origGrace := trayMenuOpenGrace
+	origTimeout := trayNativeProbeTimeout
+	t.Cleanup(func() {
+		trayQuitting.Store(true)
+		trayLoopHeartbeat.Store(origHB)
+		probeNativeTrayPumpFn = origProbe
+		trayMenuOpenFn = origMenuOpen
+		trayMenuOpenGrace = origGrace
+		trayNativeProbeTimeout = origTimeout
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+	trayLoopHeartbeat.Store(time.Now().UnixNano())
+	trayNativeProbeTimeout = 50 * time.Millisecond
+	trayMenuOpenGrace = 50 * time.Millisecond
+	trayMenuOpenFn = func() bool { return true } // 持续报告菜单打开态
+	probeNativeTrayPumpFn = func(_ time.Duration) error {
+		return errors.New("模拟菜单展开期间原生消息泵死锁")
+	}
+
+	app := NewApp()
+	ctx, cancel := context.WithCancel(context.Background())
+	monDone := make(chan struct{})
+	go func() {
+		defer close(monDone)
+		app.runTrayHeartbeatMonitor(ctx, 15*time.Millisecond, 10*time.Second)
+	}()
+	defer func() {
+		cancel()
+		<-monDone
+	}()
+
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_native_pump_unresponsive") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("I2 超过菜单宽限期后未恢复原生探活并写出 tray_native_pump_unresponsive 栈转储")
+}
+
+// TestI3TrayQuitWatchdogCancelledOnSlowNormalShutdown 行为级回归 I3：
+// 当 runtime.Quit 正常进入 OnShutdown 但清理耗时超过首阶段 trayQuitTimeout（4s）且在宽限期内完成时，
+// 看门狗应被正常取消，绝不误写 tray_quit_timeout 栈转储，也绝不强制 os.Exit(0)。
+func TestI3TrayQuitWatchdogCancelledOnSlowNormalShutdown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origRuntimeQuit := trayQuitRuntimeFn
+	origSystrayQuit := trayQuitSystrayFn
+	origExit := trayQuitExitFn
+	origTimeout := trayQuitTimeout
+	origGrace := trayShutdownGrace
+	origForceWait := trayForceStopWait
+	t.Cleanup(func() {
+		notifyTrayShutdownCompleted()
+		trayQuitRuntimeFn = origRuntimeQuit
+		trayQuitSystrayFn = origSystrayQuit
+		trayQuitExitFn = origExit
+		trayQuitTimeout = origTimeout
+		trayShutdownGrace = origGrace
+		trayForceStopWait = origForceWait
+		trayQuitting.Store(false)
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+
+	var exitCalled atomic.Bool
+	trayQuitTimeout = 40 * time.Millisecond
+	trayShutdownGrace = 300 * time.Millisecond
+	trayForceStopWait = 30 * time.Millisecond
+	trayQuitSystrayFn = func() {}
+	trayQuitExitFn = func(_ int) { exitCalled.Store(true) }
+	trayQuitRuntimeFn = func(_ context.Context) {
+		// 模拟正常进入 OnShutdown 且停内核耗时（80ms）大于首阶段 40ms 阈值
+		notifyTrayShutdownEntered()
+		time.Sleep(80 * time.Millisecond)
+		notifyTrayShutdownCompleted()
+	}
+
+	app := NewApp()
+	app.ctx = context.Background()
+	app.trayQuitAsync()
+
+	// 等待超过首阶段超时 + 正常清理完成时间，确认无误强退、无误落栈
+	time.Sleep(180 * time.Millisecond)
+	if exitCalled.Load() {
+		t.Fatal("I3 正常慢退出在宽限期内完成，不应触发强制 os.Exit")
+	}
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	if _, err := os.Stat(dumpPath); err == nil {
+		t.Fatal("I3 正常慢退出不应误写 tray_quit_timeout 栈转储")
+	}
 }

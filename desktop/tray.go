@@ -57,15 +57,21 @@ var (
 	trayLastView  trayViewState
 	trayHasCached bool
 
-	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活与菜单打开态（G1 / G3 / G4）。
+	trayQuitMu            sync.Mutex
+	trayShutdownEnteredCh chan struct{}
+	trayShutdownDoneCh    chan struct{}
+
+	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活与菜单打开态（G1 / G3 / G4 / I2 / I3）。
 	trayQuitRuntimeFn      = func(ctx context.Context) { runtime.Quit(ctx) }
 	trayQuitSystrayFn      = func() { systray.Quit() }
 	trayQuitExitFn         = os.Exit
 	trayQuitTimeout        = 4 * time.Second
+	trayShutdownGrace      = 8 * time.Second
 	trayForceStopWait      = 1500 * time.Millisecond
 	probeNativeTrayPumpFn  = defaultProbeNativeTrayPump
 	trayMenuOpenFn         = defaultTrayMenuOpen
 	trayNativeProbeTimeout = 3 * time.Second
+	trayMenuOpenGrace      = 10 * time.Second
 )
 
 // startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
@@ -121,7 +127,7 @@ func (a *App) onTrayReady() {
 	trayNativeReady.Store(true)
 	trayLoopHeartbeat.Store(time.Now().UnixNano())
 	go a.trayLoop()
-	go a.runTrayHeartbeatMonitor(10*time.Second, 25*time.Second)
+	go a.runTrayHeartbeatMonitor(context.Background(), 10*time.Second, 25*time.Second)
 }
 
 const (
@@ -187,27 +193,41 @@ func (a *App) trayLoop() {
 	}
 }
 
-// runTrayHeartbeatMonitor 独立监测 trayLoop 心跳与 Win32 原生 systray 消息泵活性（G4）：
-// 即使未点击菜单，若 Go 分发循环停滞或 Win32 托盘窗口（SystrayClass）对 WM_NULL 无响应，均自动留栈诊断。
-func (a *App) runTrayHeartbeatMonitor(checkInterval, stallThreshold time.Duration) {
+// runTrayHeartbeatMonitor 独立监测 trayLoop 心跳与 Win32 原生 systray 消息泵活性（G4 / O2 / I2）：
+// 即使未点击菜单，若 Go 分发循环停滞或 Win32 托盘窗口（SystrayClass）对 WM_NULL 无响应，均自动留栈诊断；
+// 右键菜单正常展开宽限期（trayMenuOpenGrace）内跳过探活避免误报，超过宽限期仍恢复探活以捕获菜单态卡死。
+func (a *App) runTrayHeartbeatMonitor(ctx context.Context, checkInterval, stallThreshold time.Duration) {
 	t := time.NewTicker(checkInterval)
 	defer t.Stop()
-	for range t.C {
+	var menuOpenSince time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 		if trayQuitting.Load() {
 			return
 		}
 		if last := trayLoopHeartbeat.Load(); last != 0 && time.Since(time.Unix(0, last)) > stallThreshold {
 			writeHangStackDump("tray_loop_heartbeat_stalled")
 		}
-		if trayQuitting.Load() {
+		if trayQuitting.Load() || ctx.Err() != nil {
 			return
 		}
-		// O2：托盘右键菜单模态展开期间跳过原生 WM_NULL 探活，避免模态消息循环导致误报。
+		// O2 / I2：菜单短暂展开期间跳过原生 WM_NULL 探活防误报；若菜单持续展开超过宽限期仍执行探活，避免掩盖菜单态卡死。
 		if trayMenuOpenFn() {
-			continue
+			if menuOpenSince.IsZero() {
+				menuOpenSince = time.Now()
+			}
+			if time.Since(menuOpenSince) < trayMenuOpenGrace {
+				continue
+			}
+		} else {
+			menuOpenSince = time.Time{}
 		}
 		if err := probeNativeTrayPumpFn(trayNativeProbeTimeout); err != nil {
-			if trayQuitting.Load() {
+			if trayQuitting.Load() || ctx.Err() != nil {
 				return
 			}
 			aiEvent("warn", "tray_native_pump_unresponsive", map[string]any{"error": err.Error()})
@@ -279,18 +299,74 @@ func (a *App) trayRefreshAsync() {
 	}()
 }
 
-// trayQuitAsync 安全退出（G1 修复）：先启动独立超时看门狗再异步调用 runtime.Quit，
-// 即使主线程/WebView2 卡死或锁被长期持有，看门狗仍会在 trayQuitTimeout 后自动留栈、带超时清理并强制退出。
+func beginTrayQuitWatchdog() (enteredCh, doneCh chan struct{}) {
+	trayQuitMu.Lock()
+	defer trayQuitMu.Unlock()
+	enteredCh = make(chan struct{})
+	doneCh = make(chan struct{})
+	trayShutdownEnteredCh = enteredCh
+	trayShutdownDoneCh = doneCh
+	return enteredCh, doneCh
+}
+
+func notifyTrayShutdownEntered() {
+	trayQuitMu.Lock()
+	ch := trayShutdownEnteredCh
+	trayShutdownEnteredCh = nil
+	trayQuitMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func notifyTrayShutdownCompleted() {
+	trayQuitMu.Lock()
+	entered := trayShutdownEnteredCh
+	trayShutdownEnteredCh = nil
+	done := trayShutdownDoneCh
+	trayShutdownDoneCh = nil
+	trayQuitMu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if done != nil {
+		close(done)
+	}
+}
+
+// trayQuitAsync 安全退出（G1 / I3）：先启动两阶段独立看门狗再异步调用 runtime.Quit：
+// 1) 若主线程/WebView2 卡死导致 trayQuitTimeout 内未进入 OnShutdown，自动留栈、带超时清理并强制退出；
+// 2) 若正常进入 OnShutdown，自动切换为更充裕的 trayShutdownGrace，正常清理完成即取消看门狗不误强退；
+// 3) 仅当 OnShutdown 自身死锁超过 trayShutdownGrace 时才触发兜底强退。
 func (a *App) trayQuitAsync() {
 	if !trayQuitting.CompareAndSwap(false, true) {
 		return
 	}
 	a.quitting = true
+	enteredCh, doneCh := beginTrayQuitWatchdog()
 
 	// 1. 先起独立计时看门狗，从点击退出的瞬间开始计时（不依赖 runtime.Quit 是否返回）
 	go func() {
-		time.Sleep(trayQuitTimeout)
-		writeHangStackDump("tray_quit_timeout")
+		trigger := ""
+		timer := time.NewTimer(trayQuitTimeout)
+		defer timer.Stop()
+		select {
+		case <-doneCh:
+			return
+		case <-enteredCh:
+			// 已确认主线程活跃并进入 OnShutdown，给予正常停内核/还原系统代理的宽限期，完成后直接取消看门狗
+			graceTimer := time.NewTimer(trayShutdownGrace)
+			defer graceTimer.Stop()
+			select {
+			case <-doneCh:
+				return
+			case <-graceTimer.C:
+				trigger = "tray_quit_shutdown_timeout"
+			}
+		case <-timer.C:
+			trigger = "tray_quit_timeout"
+		}
+		writeHangStackDump(trigger)
 		cleanDone := make(chan struct{})
 		go func() {
 			defer close(cleanDone)

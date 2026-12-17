@@ -104,6 +104,9 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
 // shutdown 在窗口关闭时停掉本地内核与在途临时测速进程，避免留下孤儿进程。
 func (a *App) shutdown(_ context.Context) {
+	// I3：通知退出看门狗已正常进入 OnShutdown，并在清理完成后彻底取消兜底强退计时器
+	notifyTrayShutdownEntered()
+	defer notifyTrayShutdownCompleted()
 	// 仅在系统代理确实由本程序接管时才还原，避免误关用户正在使用的其他代理软件
 	core.StopActiveProbe()
 	a.restoreSystemProxyIfOwned()

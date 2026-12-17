@@ -1169,13 +1169,17 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 
 	hadOwnSysProxy := false
 	if enable {
-		// 记录开启 TUN 前系统代理是否由本程序接管并持久化到设置（R1），
-		// 显式覆写避免历史异常残留的 true 影响后续关闭 TUN 行为；
-		// 无论失败回滚、正常运行关闭、停机态关闭后重连还是直接 StartProxy 回退，均在普通模式运行后对称恢复。
+		// 记录开启 TUN 前系统代理是否由本程序接管并持久化到设置（R1 / I1）：
+		// - 运行中开启 TUN 时以当前实时状态为准显式覆写，清除历史异常残留的 true；
+		// - 停机态重新开启 TUN 时保留尚未消费的待恢复标记，避免“停机→关 TUN→未启动→再开 TUN”丢失恢复意图。
 		hadOwnSysProxy = proxySysOnFn(a)
 		if err := a.updateSettings(func(s *settings) {
 			s.TunMode = true
-			s.RestoreSysProxyOnTunOff = hadOwnSysProxy
+			if running {
+				s.RestoreSysProxyOnTunOff = hadOwnSysProxy
+			} else {
+				s.RestoreSysProxyOnTunOff = s.RestoreSysProxyOnTunOff || hadOwnSysProxy
+			}
 		}); err != nil {
 			return nil, err
 		}
