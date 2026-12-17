@@ -17,13 +17,14 @@ import (
 
 // ChooseFolder 让用户选一个目录，取消时返回空串。
 func (a *App) ChooseFolder(title string) (string, error) {
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if ctx == nil {
 		return "", fmt.Errorf("窗口尚未就绪")
 	}
 	if title == "" {
 		title = "选择目录"
 	}
-	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+	return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{
 		Title: title,
 	})
 }
@@ -116,10 +117,11 @@ func (a *App) ExportBundle() (string, error) {
 	if len(profs) == 0 {
 		return "", fmt.Errorf("还没有节点可导出")
 	}
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if ctx == nil {
 		return "", fmt.Errorf("窗口尚未就绪")
 	}
-	dst, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+	dst, err := runtime.SaveFileDialog(ctx, runtime.SaveDialogOptions{
 		Title:           "导出客户端配置",
 		DefaultFilename: fmt.Sprintf("vpsladder-configs-%s.zip", time.Now().Format("20060102")),
 		Filters:         []runtime.FileFilter{{DisplayName: "Zip 压缩包", Pattern: "*.zip"}},
@@ -206,8 +208,8 @@ func (a *App) Restart() {
 		return
 	}
 	releaseSingleInstance()
-	a.quitting = true
-	if a.ctx != nil {
-		runtime.Quit(a.ctx)
+	a.quitting.Store(true)
+	if ctx := a.getContext(); ctx != nil {
+		runtime.Quit(ctx)
 	}
 }

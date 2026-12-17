@@ -82,7 +82,9 @@ var (
 	proxyCoreRunningLocked = func() bool {
 		return coreMgr != nil && coreMgr.Running()
 	}
-	isAdminFn = isAdmin
+	proxyWriteRegFn    = writeProxyRegistry
+	relaunchElevatedFn = relaunchElevated
+	isAdminFn          = isAdmin
 
 	// P2 启动后单次协议探活与自动回退钩子（测试可替换）
 	postStartGuardWait = 600 * time.Millisecond
@@ -928,11 +930,13 @@ func (a *App) ProbeDelay(node string) (int, error) {
 	return cli.Delay(node, "")
 }
 
-// Disconnect 断开：如系统代理由本程序接管则先还原，再停内核。
+// Disconnect 断开：全程持有 proxyOpMu 串行化系统代理还原与内核停止，防止与模式切换交错（A1）。
 func (a *App) Disconnect() *ProxyStatus {
 	start := time.Now()
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
 	a.restoreSystemProxyIfOwned()
-	st, _ := a.StopProxy()
+	st, _ := proxyStopCoreFn(a)
 	logSlowOp("disconnect", start, 5*time.Second, nil)
 	return st
 }
@@ -964,9 +968,15 @@ func (a *App) SystemProxyOn() bool {
 	return reg.Enable == 1 && reg.Server == fmt.Sprintf("127.0.0.1:%d", port)
 }
 
-// SetSystemProxy 打开/关闭系统代理。
+// SetSystemProxy 打开/关闭系统代理（A2 / A3 / A5）：
+// - 在 proxyMu 下读取 mixedPort，消除与 startProxyCore 的数据竞争（A3）；
+// - 还原备份时仅在注册表写入成功后清理 proxy-backup.json，失败则向上返回错误并保留备份（A5）；
+// - 手动开启成功或非 TUN 设置态下关闭成功后，清零 RestoreSysProxyOnTunOff，防止后续重启违背用户选择回潮（A2）。
 func (a *App) SetSystemProxy(enable bool) error {
 	if enable {
+		proxyMu.Lock()
+		port := mixedPort
+		proxyMu.Unlock()
 		// 第一次接管前，把系统原来的代理设置存一份，断开时还原
 		if _, ok := readProxyBackup(); !ok {
 			if reg, err := readProxyRegistry(); err == nil {
@@ -977,14 +987,39 @@ func (a *App) SetSystemProxy(enable bool) error {
 				})
 			}
 		}
-		return writeProxyRegistry(1, fmt.Sprintf("127.0.0.1:%d", mixedPort), systemProxyOverride)
-	}
-	if b, ok := readProxyBackup(); ok {
-		_ = writeProxyRegistry(b.Enable, b.Server, b.Override)
-		clearProxyBackup()
+		if err := proxyWriteRegFn(1, fmt.Sprintf("127.0.0.1:%d", port), systemProxyOverride); err != nil {
+			return err
+		}
+		a.clearPendingSysProxyRestoreIfNeeded(true)
 		return nil
 	}
-	return writeProxyRegistry(0, "", "")
+	if b, ok := readProxyBackup(); ok {
+		if err := proxyWriteRegFn(b.Enable, b.Server, b.Override); err != nil {
+			return err
+		}
+		clearProxyBackup()
+	} else {
+		if err := proxyWriteRegFn(0, "", ""); err != nil {
+			return err
+		}
+	}
+	a.clearPendingSysProxyRestoreIfNeeded(false)
+	return nil
+}
+
+func (a *App) clearPendingSysProxyRestoreIfNeeded(enabled bool) {
+	if !a.readSettings().RestoreSysProxyOnTunOff {
+		return
+	}
+	_ = a.updateSettings(func(s *settings) {
+		if !s.RestoreSysProxyOnTunOff {
+			return
+		}
+		// 开启 TUN 释放系统代理前已先落盘 s.TunMode=true，此处仅在开启成功或非 TUN 态关闭成功时清零
+		if enabled || !s.TunMode {
+			s.RestoreSysProxyOnTunOff = false
+		}
+	})
 }
 
 // looksLikeOurProxy 判断当前 Windows 系统代理注册表项是否像本程序写入的残留设置。
@@ -1098,6 +1133,9 @@ func (a *App) SetRouteMode(mode string) (*ProxyStatus, error) {
 }
 
 func (a *App) setRouteMode(mode string) (*ProxyStatus, error) {
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
+
 	mode = core.NormalizeRouteMode(mode)
 	if err := a.updateSettings(func(s *settings) {
 		s.RouteMode = mode
@@ -1107,22 +1145,22 @@ func (a *App) setRouteMode(mode string) (*ProxyStatus, error) {
 
 	proxyMu.Lock()
 	activeRouteMode = mode
-	running := coreMgr != nil && coreMgr.Running()
+	running := proxyCoreRunningLocked()
 	prof := proxyProfile
 	prevNode := currentNode
 	proxyMu.Unlock()
 
 	if !running || prof == "" {
-		return a.ProxyStatusNow(), nil
+		return proxySnapshotFn(a), nil
 	}
 	wasSys := proxySysOnFn(a)
-	_, _ = a.StopProxy()
+	_, _ = proxyStopCoreFn(a)
 	if prevNode != "" {
 		proxyMu.Lock()
 		currentNode = prevNode
 		proxyMu.Unlock()
 	}
-	st, err := a.StartProxy(prof)
+	st, err := a.startProxyLockedOp(prof)
 	if err != nil {
 		if wasSys {
 			if isTunFallbackError(err) {
@@ -1133,11 +1171,11 @@ func (a *App) setRouteMode(mode string) (*ProxyStatus, error) {
 				_ = proxySetSysFn(a, false)
 			}
 		}
-		return a.ProxyStatusNow(), err
+		return proxySnapshotFn(a), err
 	}
 	if wasSys && !st.TunMode {
 		_ = proxySetSysFn(a, true)
-		st = a.ProxyStatusNow()
+		st = proxySnapshotFn(a)
 	}
 	return st, nil
 }
@@ -1157,6 +1195,10 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 	if enable && !isAdminFn() {
 		return nil, fmt.Errorf("NEED_ADMIN:TUN 模式需要管理员权限以创建虚拟网卡（wintun）")
 	}
+
+	// A1：全程持有 proxyOpMu 覆盖模式切换与停启区间，防止系统托盘启停插队交错
+	proxyOpMu.Lock()
+	defer proxyOpMu.Unlock()
 
 	curBefore := proxySnapshotFn(a)
 	running := curBefore != nil && curBefore.Running
@@ -1205,14 +1247,14 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 	if !running || prof == "" {
 		return proxySnapshotFn(a), nil
 	}
-	_, _ = a.StopProxy()
+	_, _ = proxyStopCoreFn(a)
 	// 保留用户在切换 TUN 前已选定的出站协议（例如从 Hysteria2 切到 VLESS-REALITY 后再开 TUN）
 	if prevNode != "" {
 		proxyMu.Lock()
 		currentNode = prevNode
 		proxyMu.Unlock()
 	}
-	st, err := a.StartProxy(prof)
+	st, err := a.startProxyLockedOp(prof)
 	if err != nil && enable {
 		// R1：系统代理对称恢复已在 startProxyLockedOp 集中处理；若无待恢复标记且已回到普通模式，明确告知未改动原系统代理
 		var fbErr *tunFallbackError
@@ -1238,7 +1280,7 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 		return err
 	}
 	proxyMu.Lock()
-	wasRunning := coreMgr != nil && coreMgr.Running()
+	wasRunning := proxyCoreRunningLocked()
 	prof := proxyProfile
 	proxyMu.Unlock()
 	wasSys := proxySysOnFn(a)
@@ -1249,13 +1291,20 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 			prevTun = s.TunMode
 			prevRestore = s.RestoreSysProxyOnTunOff
 			s.TunMode = true
-			s.RestoreSysProxyOnTunOff = wasSys
+			// A4：与 I1 对齐——运行中提权以当前系统代理状态覆写，停机态提权则保留尚未消费的待恢复标记
+			if wasRunning {
+				s.RestoreSysProxyOnTunOff = wasSys
+			} else {
+				s.RestoreSysProxyOnTunOff = s.RestoreSysProxyOnTunOff || wasSys
+			}
 		}); err != nil {
 			return err
 		}
 	}
 
-	a.restoreSystemProxyIfOwned()
+	if wasSys {
+		_ = proxySetSysFn(a, false)
+	}
 	_, _ = a.StopProxy()
 
 	cwd, _ := os.Getwd()
@@ -1264,7 +1313,7 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 	}
 	// 保持单实例锁直到 ShellExecuteW 成功：UAC 停留期间杜绝无锁裸奔，取消 UAC 无需 re-acquire；
 	// 取消时自动恢复原本运行中的代理与系统代理状态；新提权进程带 --handoff 重试等待旧实例释放锁后接棒（C11）。
-	if err := relaunchElevated(exe, os.Args[1:], cwd); err != nil {
+	if err := relaunchElevatedFn(exe, os.Args[1:], cwd); err != nil {
 		if enableTun {
 			_ = a.updateSettings(func(s *settings) {
 				s.TunMode = prevTun
@@ -1280,9 +1329,9 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 	}
 
 	releaseSingleInstance()
-	a.quitting = true
-	if a.ctx != nil {
-		runtime.Quit(a.ctx)
+	a.quitting.Store(true)
+	if ctx := a.getContext(); ctx != nil {
+		runtime.Quit(ctx)
 	}
 	return nil
 }

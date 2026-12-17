@@ -237,7 +237,8 @@ func (a *App) runTrayHeartbeatMonitor(ctx context.Context, checkInterval, stallT
 }
 
 func (a *App) trayShowWindowAsync() {
-	if a.ctx == nil || !trayShowBusy.CompareAndSwap(false, true) {
+	ctx := a.getContext()
+	if ctx == nil || !trayShowBusy.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -246,8 +247,8 @@ func (a *App) trayShowWindowAsync() {
 		go func() {
 			defer close(done)
 			defer func() { _ = recover() }()
-			runtime.WindowUnminimise(a.ctx)
-			runtime.WindowShow(a.ctx)
+			runtime.WindowUnminimise(ctx)
+			runtime.WindowShow(ctx)
 		}()
 		select {
 		case <-done:
@@ -342,7 +343,7 @@ func (a *App) trayQuitAsync() {
 	if !trayQuitting.CompareAndSwap(false, true) {
 		return
 	}
-	a.quitting = true
+	a.quitting.Store(true)
 	enteredCh, doneCh := beginTrayQuitWatchdog()
 
 	// 1. 先起独立计时看门狗，从点击退出的瞬间开始计时（不依赖 runtime.Quit 是否返回）
@@ -381,8 +382,7 @@ func (a *App) trayQuitAsync() {
 	}()
 
 	// 2. 异步通知 Wails 主循环退出（即使主线程卡死也不阻塞本函数）
-	if a.ctx != nil {
-		ctx := a.ctx
+	if ctx := a.getContext(); ctx != nil {
 		go func() {
 			defer func() { _ = recover() }()
 			trayQuitRuntimeFn(ctx)

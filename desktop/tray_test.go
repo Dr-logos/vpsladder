@@ -143,7 +143,7 @@ func TestTrayQuitWatchdogFiresWhenRuntimeQuitBlocks(t *testing.T) {
 	trayForceStopWait = 30 * time.Millisecond
 
 	app := NewApp()
-	app.ctx = context.Background()
+	app.setContext(context.Background())
 	app.trayQuitAsync()
 
 	if !systrayQuitCalled {
@@ -463,7 +463,7 @@ func TestI3TrayQuitWatchdogCancelledOnSlowNormalShutdown(t *testing.T) {
 	}
 
 	app := NewApp()
-	app.ctx = context.Background()
+	app.setContext(context.Background())
 	app.trayQuitAsync()
 
 	// 等待超过首阶段超时 + 正常清理完成时间，确认无误强退、无误落栈

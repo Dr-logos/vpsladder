@@ -15,6 +15,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -28,10 +29,25 @@ import (
 
 // App 是暴露给前端的门面。
 type App struct {
+	ctxMu    sync.RWMutex
 	ctx      context.Context
+	svcMu    sync.Mutex
 	svc      *service.Service
 	cfg      Config
-	quitting bool
+	quitting atomic.Bool
+}
+
+func (a *App) setContext(ctx context.Context) {
+	a.ctxMu.Lock()
+	a.ctx = ctx
+	a.ctxMu.Unlock()
+}
+
+func (a *App) getContext() context.Context {
+	a.ctxMu.RLock()
+	ctx := a.ctx
+	a.ctxMu.RUnlock()
+	return ctx
 }
 
 // Config 是本地路径信息，前端启动时读一次。
@@ -48,7 +64,7 @@ func NewApp() *App {
 }
 
 func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
+	a.setContext(ctx)
 	// 首次运行落一份默认设置，方便用户直接看到/编辑
 	if p, err := a.settingsPath(); err == nil {
 		if _, err := os.Stat(p); err != nil {
@@ -91,11 +107,11 @@ func (a *App) startup(ctx context.Context) {
 
 // beforeClose 按设置处理关闭：默认收进托盘，也可直接退出。
 func (a *App) beforeClose(ctx context.Context) bool {
-	if a.quitting {
+	if a.quitting.Load() {
 		return false
 	}
 	if a.readSettings().CloseAction == closeQuit {
-		a.quitting = true
+		a.quitting.Store(true)
 		return false // 放行关闭，shutdown 会停掉内核
 	}
 	runtime.WindowHide(ctx)
@@ -114,6 +130,8 @@ func (a *App) shutdown(_ context.Context) {
 }
 
 func (a *App) ensure() (*service.Service, error) {
+	a.svcMu.Lock()
+	defer a.svcMu.Unlock()
 	if a.svc != nil {
 		return a.svc, nil
 	}
@@ -141,10 +159,11 @@ func (a *App) Env() (Config, error) {
 }
 
 func (a *App) emit(e service.Event) {
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if ctx == nil {
 		return
 	}
-	runtime.EventsEmit(a.ctx, "deploy:event", e)
+	runtime.EventsEmit(ctx, "deploy:event", e)
 }
 
 func (a *App) hooks() service.Hooks {
@@ -969,7 +988,8 @@ func (a *App) QRCodes(name string) ([]QRItem, error) {
 
 // PickKeyFile 打开文件选择框挑私钥。
 func (a *App) PickKeyFile() (string, error) {
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if ctx == nil {
 		return "", fmt.Errorf("窗口还没准备好")
 	}
 	dir := ""
@@ -978,7 +998,7 @@ func (a *App) PickKeyFile() (string, error) {
 			dir = filepath.Join(home, ".ssh")
 		}
 	}
-	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+	path, err := runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
 		Title:            "选择 SSH 私钥",
 		DefaultDirectory: dir,
 	})
@@ -1040,10 +1060,11 @@ func validateLocalDir(path string) (string, error) {
 
 // CopyText 写系统剪贴板。
 func (a *App) CopyText(text string) error {
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if ctx == nil {
 		return fmt.Errorf("窗口还没准备好")
 	}
-	runtime.ClipboardSetText(a.ctx, text)
+	runtime.ClipboardSetText(ctx, text)
 	return nil
 }
 
