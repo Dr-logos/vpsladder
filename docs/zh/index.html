@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vpsladder — Windows 一键部署 VLESS-REALITY + Hysteria2 VPS 节点</title>
+  <meta name="description" content="vpsladder 是基于 sing-box 的 MIT 开源 Windows 桌面端与命令行工具：填 4 个字段通过 SSH 将 systemd Linux VPS 部署为 VLESS-REALITY + Hysteria2 节点，免域名免证书，内置本地代理、TUN、无代理测速与受控分享。">
+  <link rel="canonical" href="https://dr-logos.github.io/vpsladder/zh/">
+  <link rel="alternate" hreflang="en" href="https://dr-logos.github.io/vpsladder/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://dr-logos.github.io/vpsladder/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://dr-logos.github.io/vpsladder/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta property="og:title" content="vpsladder — Windows 一键部署 VLESS-REALITY + Hysteria2 节点">
+  <meta property="og:description" content="4 个字段免登录部署独立 sing-box 节点（VLESS-REALITY + Hysteria2），内置本地代理/TUN 与受控分享，附 SBOM 与 SLSA Build Level 2 构建溯源证明。">
+  <meta property="og:url" content="https://dr-logos.github.io/vpsladder/zh/">
+  <meta property="og:image" content="https://dr-logos.github.io/vpsladder/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="vpsladder — Windows 一键部署 VLESS-REALITY + Hysteria2 节点">
+  <meta name="twitter:description" content="开源 Windows 桌面端与 CLI，4 字段一键部署 sing-box VPS 节点，免域名免证书，MIT 许可。">
+  <meta name="twitter:image" content="https://dr-logos.github.io/vpsladder/social-preview.png">
+  <link rel="stylesheet" href="../site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "vpsladder",
+    "inLanguage": "zh-CN",
+    "description": "基于 sing-box 的 MIT 开源 Windows 桌面端与命令行工具：填写 4 个字段通过 SSH 将 systemd Linux VPS 部署为 VLESS-REALITY + Hysteria2 节点，内置本地代理、TUN 模式与独立凭据受控分享。",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Windows 10, Windows 11",
+    "license": "https://opensource.org/licenses/MIT",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "downloadUrl": "https://github.com/Dr-logos/vpsladder/releases/latest",
+    "codeRepository": "https://github.com/Dr-logos/vpsladder"
+  }
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="https://github.com/Dr-logos/vpsladder">
+        <span class="logo">VL</span>
+        <span>vpsladder</span>
+      </a>
+      <nav>
+        <a href="https://github.com/Dr-logos/vpsladder/releases/latest">下载发布版</a>
+        <a href="https://github.com/Dr-logos/vpsladder/blob/main/README.md">中文文档</a>
+        <a href="https://github.com/Dr-logos/vpsladder/blob/main/docs/SECURITY.md">安全设计</a>
+        <a class="lang-link" href="../" hreflang="en">English</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>在 Windows 上一键部署 VLESS-REALITY + Hysteria2 VPS 节点</h1>
+        <p class="sub">
+          基于 <strong>sing-box</strong> 的 MIT 开源 Windows 10/11 桌面端与命令行工具。只需填写地址、名称、SSH 密钥/密码、端口四个字段——免域名、免证书、免手写 JSON；内置本地代理与 TUN、无代理全节点测速与受控分享。
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://github.com/Dr-logos/vpsladder/releases/latest">下载最新版（Windows x64 免安装）</a>
+          <a class="btn" href="https://github.com/Dr-logos/vpsladder">查看 GitHub 源码</a>
+          <a class="btn" href="https://github.com/Dr-logos/vpsladder/blob/main/docs/SECURITY.md">安全与溯源设计</a>
+        </div>
+
+        <div class="pills">
+          <span class="pill">sing-box</span>
+          <span class="pill">VLESS-REALITY</span>
+          <span class="pill">Hysteria2 证书固定</span>
+          <span class="pill">Windows 桌面 + CLI</span>
+          <span class="pill">DPAPI + SSH TOFU</span>
+          <span class="pill">SLSA Build Level 2</span>
+          <span class="pill">MIT · 零遥测</span>
+        </div>
+
+        <img class="shot" src="../social-preview.png" alt="vpsladder Windows 桌面界面预览：展示节点分协议延迟、本地代理控制、协议切换与 TUN 开关">
+      </section>
+
+      <section>
+        <h2>核心特性</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>四字段一键部署与自动回滚</h3>
+            <p>自动探测系统、架构、NAT 与 443 端口占用，校验 sing-box SHA-256，实测 REALITY 伪装目标，先 check 后备份原子替换，启动失败自动回滚。</p>
+          </div>
+          <div class="card">
+            <h3>内置本地代理、TUN 与全节点测速</h3>
+            <p>内嵌 sing-box 客户端，支持系统代理备份还原、Wintun TUN 双路自检回滚、协议自动回退，以及无需启动正式代理的全节点并发测速。</p>
+          </div>
+          <div class="card">
+            <h3>独立凭据与配额的受控分享</h3>
+            <p>为每位朋友分配独立凭据与端口（20000–20099），支持 nftables/iptables 用量配额、有效期与防火墙即时暂停/吊销，不暴露主凭据也不中断主节点。</p>
+          </div>
+          <div class="card">
+            <h3>透明可审计的安全供应链</h3>
+            <p>本机 DPAPI 加密、SSH TOFU 指纹校验、远端独立低权隔离、零遥测，并随每个 GitHub Release 提供 SBOM、SHA256SUMS 与 GitHub Artifact Attestations（SLSA Build Level 2）。</p>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>下载完整性与 SLSA 溯源校验</h2>
+        <pre><code># 1. 核对压缩包 SHA-256（与 Release 页 SHA256SUMS.txt 比对）
+Get-FileHash .\vpsladder-*-windows-amd64.zip -Algorithm SHA256
+
+# 2. 使用 GitHub CLI 校验 GitHub Artifact Attestations（SLSA Build Level 2 构建溯源证明）
+gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder</code></pre>
+      </section>
+
+      <section>
+        <h2>与其他方案的对比</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>维度</th>
+              <th>Shell 一键脚本</th>
+              <th>Web 面板（3x-ui / s-ui）</th>
+              <th>vpsladder</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>交互方式</strong></td>
+              <td>需 SSH 登录服务器敲菜单</td>
+              <td>需在 VPS 常驻并暴露 Web 管理口</td>
+              <td><strong>Windows 本机 GUI / CLI 编排（远端零面板）</strong></td>
+            </tr>
+            <tr>
+              <td><strong>客户端集成</strong></td>
+              <td>仅出链接，需另装第三方客户端</td>
+              <td>仅出链接/订阅，需另装第三方客户端</td>
+              <td><strong>内置本地代理、TUN、全节点测速与 3 步导入</strong></td>
+            </tr>
+            <tr>
+              <td><strong>多人分享</strong></td>
+              <td>多为共享主凭据，难单独吊销</td>
+              <td>依赖面板常驻进程与数据库</td>
+              <td><strong>独立凭据/端口 + 防火墙即时暂停与配额</strong></td>
+            </tr>
+            <tr>
+              <td><strong>共存与回滚</strong></td>
+              <td>多数重跑直接覆盖配置</td>
+              <td>手动处理端口与服务冲突</td>
+              <td><strong>独立 /etc/vpsladder + 端口自动回退 + 失败回滚</strong></td>
+            </tr>
+            <tr>
+              <td><strong>供应链溯源</strong></td>
+              <td>多为在线 curl | bash 执行</td>
+              <td>二进制与依赖来源分散</td>
+              <td><strong>GitHub Actions 干净构建 + SBOM + SLSA Build Level 2</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>常见问题 (FAQ)</h2>
+
+        <details open>
+          <summary>需要域名或 SSL 证书吗？</summary>
+          <p>不需要。VLESS-REALITY 直接在 VPS 上实测真实 TLS 1.3 目标站点；Hysteria2 使用自动生成的自签证书并强制启用 SPKI / DER 证书固定，无需购买域名或续签证书。</p>
+        </details>
+
+        <details>
+          <summary>支持哪些 VPS 系统与本机环境？</summary>
+          <p>本机支持 Windows 10/11 x64（含 WebView2 Runtime）；远端 VPS 支持带 systemd 的 Linux（Debian 10+、Ubuntu 18.04+、CentOS 7+、Rocky/Alma、Arch、openSUSE 等，支持 amd64/arm64）。不支持 Alpine、OpenWrt 或无 systemd 容器。</p>
+        </details>
+
+        <details>
+          <summary>会覆盖服务器上已有的 nginx、xray 或 sing-box 吗？</summary>
+          <p>不会。默认安装至独立路径（/etc/vpsladder、vpsladder-sing-box.service、/usr/local/bin/vpsladder-sing-box），自动探测并避开已占用的 443 端口，且覆盖前自动备份。</p>
+        </details>
+
+        <details>
+          <summary>导出链接可以在其他客户端使用吗？</summary>
+          <p>可以。会导出标准 vless://、hysteria2://、mihomo.yaml、sing-box-client.json 与二维码供兼容的桌面或移动客户端使用；同时额外提供 vpsladder:// 专用链接供本软件一键导入。</p>
+        </details>
+
+        <details>
+          <summary>为什么双击时 Windows SmartScreen 提示未知发布者？</summary>
+          <p>当前开源版本尚未购置商业 Authenticode 代码签名证书。请务必从 GitHub Releases 下载，并先按上方命令核对 SHA256SUMS.txt 与 GitHub Artifact Attestations（SLSA Build Level 2）后再运行。</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <span>vpsladder · MIT 开源许可 · 零遥测 · 个人自建网络工具</span>
+      <span>
+        <a href="https://github.com/Dr-logos/vpsladder">GitHub</a> ·
+        <a href="https://github.com/Dr-logos/vpsladder/releases">下载发布版</a> ·
+        <a href="https://github.com/Dr-logos/vpsladder/blob/main/DISCLAIMER.md">免责声明</a> ·
+        <a href="../">English</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>

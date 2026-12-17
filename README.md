@@ -9,7 +9,7 @@
 **简体中文** | [English](README.en.md)
 
 **用 Windows 桌面端或命令行，一键把 systemd Linux VPS 部署为 VLESS-REALITY + Hysteria2（sing-box）节点并直接连接使用。**
-只需填写 **地址 / 名称 / SSH 密钥或密码 / 端口** 四个字段——无需域名、无需申请证书、无需手写 JSON；内置本地代理与 TUN、无代理全节点测速、独立凭据受控分享，并以 MIT 开源发布（附 GitHub Actions 干净构建、SBOM 与 SLSA Build Level 2 溯源证明）。
+只需填写 **地址 / 名称 / SSH 密钥或密码 / 端口** 四个字段——无需域名、无需申请证书、无需手写 JSON；内置本地代理与 TUN、无代理全节点测速、独立凭据受控分享，并以 MIT 开源发布（附 GitHub Actions 干净构建、SBOM 与 GitHub Artifact Attestations / SLSA Build Level 2 构建溯源证明）。
 
 **[下载最新版（Windows x64 免安装）](https://github.com/Dr-logos/vpsladder/releases/latest)** ·
 [3 步导入朋友链接](#桌面版) ·
@@ -26,7 +26,7 @@
 # 1. 核对压缩包 SHA-256（与 Release 页 SHA256SUMS.txt 比对）
 Get-FileHash .\vpsladder-*-windows-amd64.zip -Algorithm SHA256
 
-# 2. 使用 GitHub CLI 校验 SLSA Build Level 2 构建筑造证明（可选）
+# 2. 使用 GitHub CLI 校验 GitHub Artifact Attestations（SLSA Build Level 2 构建溯源证明，可选）
 gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 ```
 
@@ -258,7 +258,7 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 | 幂等与防破坏 | 多数重跑直接覆盖 | 面板升级或误改可能影响全节点 | 先 `sing-box check` 再备份、原子替换，失败自动回滚；独立 `/etc/vpsladder` 共存不碰现有服务 |
 | 凭据与主机安全 | 部分脚本固定 seed 或跳过主机校验 | 需额外保护面板口令与 Web 攻击面 | `crypto/rand` 随机凭据 + **SSH TOFU 主机指纹校验** + 本机 **Windows DPAPI** 加密 |
 | 端口与目标探测 | 端口冲突常需手动调整 | 需手动规划端口与 SNI | 自动探测 443 占用并回退；在 VPS 侧实测 TLS 1.3 + HTTP/2 可达后再选 REALITY 目标 |
-| 供应链透明 | 多数 `curl \| bash` 在线拉取 | 二进制与依赖来源分散 | MIT 开源、GitHub Actions 干净构建、**SHA-256 + SBOM + SLSA Build Level 2 溯源证明**、零遥测 |
+| 供应链透明 | 多数 `curl \| bash` 在线拉取 | 二进制与依赖来源分散 | MIT 开源、GitHub Actions 干净构建、**SHA-256 + SBOM + GitHub Artifact Attestations（SLSA Build Level 2）**、零遥测 |
 
 实现思路参考了 [`FengZi1221/proxy-installer`](https://github.com/FengZi1221/proxy-installer)（MIT）的远程部署流程、[`XTLS/Xray-install`](https://github.com/XTLS/Xray-install) 的二进制安装方式，以及 [`0verme/ssh-proxy-node-deployer`](https://github.com/0verme/ssh-proxy-node-deployer) 的验收口径（REALITY 目标必须在服务端实测）。代码为本项目独立实现。
 
@@ -339,7 +339,7 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 - **换一台电脑怎么接管已部署的 VPS？**
   无需重新部署。在新电脑的「新建节点 → 挂接已有节点」或运行 `ladder attach -host <IP> -secret <密钥>` 即可只读同步远端受管配置；多设备发生配置变更时写操作会自动防漂移拦截并提示一键「刷新挂接」。
 - **为什么双击 `vpsladder-gui.exe` 时 Windows SmartScreen 会弹出未知发布者提示？**
-  当前开源发行版尚未购置商业 Authenticode 代码签名证书，这是 Windows 对未签名开源程序的默认拦截。请先从 [GitHub Releases](https://github.com/Dr-logos/vpsladder/releases/latest) 下载，按上方命令核对 `SHA256SUMS.txt` 与 SLSA 构建证明无误后再放行。
+  当前开源发行版尚未购置商业 Authenticode 代码签名证书，这是 Windows 对未签名开源程序的默认拦截。请先从 [GitHub Releases](https://github.com/Dr-logos/vpsladder/releases/latest) 下载，按上方命令核对 `SHA256SUMS.txt` 与 GitHub Artifact Attestations（SLSA Build Level 2）无误后再放行。
 - **不启动本地代理也能测所有节点延迟吗？**
   可以。点击左侧节点栏顶部 `⏱` 按钮（或右侧「测延迟」）会拉起一次性无入站临时测速内核，并发测量全部节点的 `Hysteria2` 与 `VLESS-REALITY` 延迟后立即清理退出，绝不触碰正式代理、系统代理或 TUN 状态。
 - **如何彻底卸载？**
@@ -386,7 +386,7 @@ Push-Location desktop; go vet ./... ; go test -count=1 ./...; Pop-Location
 git add -A
 git commit -m "chore(release): release v1.6.12"
 git tag -a v1.6.12 -m "v1.6.12: ..."
-# 4. 在干净工作树上构建并打包发布归档（含 SBOM.txt、docs/PROVENANCE.md 与 SHA256SUMS.txt；推送 v* 标签时 .github/workflows/release.yml 也会在 GitHub Actions 自动构建、发布并生成 SLSA Build Level 2 风格溯源证明）
+# 4. 在干净工作树上构建并打包发布归档（含 SBOM.txt、docs/PROVENANCE.md 与 SHA256SUMS.txt；推送 v* 标签时 .github/workflows/release.yml 也会在 GitHub Actions 自动构建、发布并签发 GitHub Artifact Attestations / SLSA Build Level 2 构建溯源证明）
 .\build.ps1 -Package
 # 5. 校验版本号、VCS 戳（vcs.modified=false）与压缩包 SHA-256
 .\ladder.exe version
@@ -402,6 +402,8 @@ Get-Content .\dist\SHA256SUMS.txt
   将来若推 GitHub 且嫌大，再迁 Git LFS；公开发布仅推送脱敏后的发布仓，切勿直接推送含个人提交邮箱的开发仓
 - 当前正式发行包中的 Windows 可执行文件尚未进行 Authenticode 代码签名，分发与下载时请通过 `SHA256SUMS.txt` 与 `SBOM.txt` 核验完整性
 ## 开发
+
+需要 **Go 1.27.5+**（与 `go.mod` / `desktop/go.mod` 一致）与 Wails CLI v2：
 
 ```powershell
 .\build.ps1                 # 同时构建 ladder.exe 与 vpsladder-gui.exe

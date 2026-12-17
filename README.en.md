@@ -41,7 +41,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 - **Built-in Windows client**: Embedded `sing-box` core with mixed HTTP/SOCKS5 proxy, optional WinINET system proxy (with original-setting backup & safe restore), Wintun TUN mode with dual-path connectivity watchdog and IPv4-only IPv6-blackhole protection, per-profile protocol persistence with one-shot auto-fallback, and zero-proxy ephemeral all-node latency probing.
 - **Controlled sharing without exposing master credentials**: Issue per-friend credentials on dedicated ports (`20000–20099`), enforce `nftables`/`iptables` traffic quotas and expiration dates, pause/resume instantly via firewall rules without restarting the primary node, and rotate master credentials without breaking active controlled shares.
 - **Multi-device management (`attach`)**: Read-only attach an existing managed VPS from another PC (`ladder attach`), with automatic drift detection before writes and clean local-only `detach`.
-- **Standard client exports**: Generates `vless://`, `hysteria2://`, `vpsladder://`, `mihomo.yaml`, `sing-box-client.json`, and QR codes for use on any desktop or mobile client.
+- **Standard client exports**: Generates standard `vless://`, `hysteria2://`, `mihomo.yaml`, `sing-box-client.json`, and QR codes for compatible desktop or mobile clients, plus `vpsladder://` import links for `vpsladder` itself.
 
 ![Dry-run config preview](docs/screenshot-preview.png)
 
@@ -54,7 +54,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 | Controlled sharing | Typically shares master credentials | Requires persistent panel service & DB | **Isolated per-friend credentials/ports**, firewall pause/quotas without restarting main node |
 | Safety & rollback | Often overwrites in place | Manual recovery on bad edits | `sing-box check` + backup + atomic swap + automatic rollback; isolated `/etc/vpsladder` coexistence |
 | Secrets & host trust | Often ignores host keys or uses weak seeds | Must harden panel auth surface | `crypto/rand` secrets + **SSH TOFU** + **Windows DPAPI** encryption + strict NTFS ACLs |
-| Supply chain | Live `curl \| bash` execution | Mixed binary provenance | MIT open source, GitHub Actions build, **SHA-256 + SBOM + SLSA Build Level 2**, zero telemetry |
+| Supply chain | Live `curl \| bash` execution | Mixed binary provenance | MIT open source, GitHub Actions build, **SHA-256 + SBOM + GitHub Artifact Attestations (SLSA Build Level 2)**, zero telemetry |
 
 ## Requirements
 
@@ -113,11 +113,11 @@ $env:VPSLADDER_SECRET = 'your-ssh-password-or-key'
 - **Will it overwrite an existing `sing-box`, `nginx`, or `xray` installation?**
   No. It installs into isolated paths (`/etc/vpsladder`, `vpsladder-sing-box.service`, `/usr/local/bin/vpsladder-sing-box`) and automatically falls back from occupied ports such as `443`.
 - **Why does Windows SmartScreen warn about an unknown publisher?**
-  The open-source Windows binaries are not yet signed with a commercial Authenticode certificate. Always download from [GitHub Releases](https://github.com/Dr-logos/vpsladder/releases/latest) and verify `SHA256SUMS.txt` and the SLSA build attestation before running.
+  The open-source Windows binaries are not yet signed with a commercial Authenticode certificate. Always download from [GitHub Releases](https://github.com/Dr-logos/vpsladder/releases/latest) and verify `SHA256SUMS.txt` and the GitHub Artifact Attestation (SLSA Build Level 2) before running.
 - **How do I cleanly uninstall everything from my VPS?**
   Run `ladder uninstall <name> -purge` (or choose **Uninstall** from the node menu in the GUI). To remove only the local copy on a secondary device, use `ladder detach <name>`.
 - **Can I build from source?**
-  Yes. Install Go 1.24+ and Wails CLI v2, then run `.\build.ps1` (or `.\build.ps1 -SkipGui` for CLI only).
+  Yes. Install **Go 1.27.5+** (matching `go.mod` / `desktop/go.mod`) and Wails CLI v2, then run `.\build.ps1` (or `.\build.ps1 -SkipGui` for CLI only).
 
 ## Disclaimer & License
 

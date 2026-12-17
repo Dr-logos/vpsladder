@@ -147,7 +147,7 @@ jobs:
             '```'
             ""
             "### 重要说明"
-            '- **构建溯源**：本发行包由 GitHub Actions 在干净标签构建，并附带 GitHub Artifact Attestations（SLSA Build Level 2 风格构建证明），可使用 `gh attestation verify` 校验。'
+            '- **构建溯源**：本发行包由 GitHub Actions 在干净标签构建，并附带 GitHub Artifact Attestations（SLSA Build Level 2 构建溯源证明），可使用 `gh attestation verify` 校验。'
             '- **Windows SmartScreen 提示**：当前可执行文件尚未购置 Authenticode 代码签名证书，首次运行如遇 SmartScreen 提示“未知发布者”，请先核对上方 SHA-256 校验和无误后点击「更多信息 → 仍要运行」。'
             '- **收到朋友分享链接**：解压后双击 `vpsladder-gui.exe` → 点击左上角 **＋** → 切换至「导入分享链接」→ 粘贴链接导入后即可启动使用。'
             '- 完整安全架构、第三方组件溯源与免责声明见压缩包内 `docs/SECURITY.md`、`docs/PROVENANCE.md`、`THIRD_PARTY_NOTICES.md` 与 `SBOM.txt`。'

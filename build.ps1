@@ -1,5 +1,5 @@
 ﻿# 一键构建：CLI + 桌面版（可选打包发布 zip 与 SHA256SUMS.txt）
-# 依赖：Go 1.24+、Wails CLI（go install github.com/wailsapp/wails/v2/cmd/wails@latest）
+# 依赖：Go 1.27.5+（与 go.mod 一致）、Wails CLI（go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2）
 # 版本号唯一来源：仓库根目录 VERSION 文件
 param(
     [switch]$SkipGui,
