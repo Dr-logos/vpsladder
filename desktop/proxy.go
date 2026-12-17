@@ -139,11 +139,14 @@ type ProxyStatus struct {
 }
 
 // StartProxy 用已保存节点启动本地代理内核。
-// 若启用了 TUN 模式，启动后立即执行 6 秒系统栈连通性自检，异常则自动关闭 TUN 并回滚到普通模式。
+// 若启用了 TUN 模式，启动后立即执行系统栈连通性自检，异常则自动关闭 TUN 并回滚到普通模式。
 func (a *App) StartProxy(name string) (*ProxyStatus, error) {
+	start := time.Now()
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
-	return a.startProxyLockedOp(name)
+	st, err := a.startProxyLockedOp(name)
+	logSlowOp("start_proxy", start, 15*time.Second, map[string]any{"profile": name})
+	return st, err
 }
 
 func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
@@ -304,6 +307,10 @@ func (a *App) runPostStartProtocolGuard(ctx context.Context, cli *clash.Client, 
 // SwitchProxyProfile 在代理运行中一键平滑切换到另一台已保存节点（UX-09）：
 // 保留既有系统代理与 TUN 开关，不触发多余 WinINET 闪烁；若新节点启动失败自动回滚回旧节点。
 func (a *App) SwitchProxyProfile(name string) (*ProxyStatus, error) {
+	start := time.Now()
+	defer func() {
+		logSlowOp("switch_proxy_profile", start, 15*time.Second, map[string]any{"profile": name})
+	}()
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
 
@@ -526,9 +533,12 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 
 // StopProxy 停止本地代理内核并彻底清理运行时状态（UX-11）。
 func (a *App) StopProxy() (*ProxyStatus, error) {
+	start := time.Now()
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
-	return a.stopProxyLockedOp()
+	st, err := a.stopProxyLockedOp()
+	logSlowOp("stop_proxy", start, 5*time.Second, nil)
+	return st, err
 }
 
 func (a *App) stopProxyLockedOp() (*ProxyStatus, error) {
@@ -562,11 +572,18 @@ func (a *App) stopProxyLockedOp() (*ProxyStatus, error) {
 	return st, nil
 }
 
-// ProxyStatusNow 返回当前状态。
+// ProxyStatusNow 返回当前状态（注册表查询在释放 proxyMu 后执行，避免持锁阻塞状态刷新）。
 func (a *App) ProxyStatusNow() *ProxyStatus {
+	start := time.Now()
 	proxyMu.Lock()
-	defer proxyMu.Unlock()
-	return snapshotLocked()
+	st := snapshotLocked()
+	mp := mixedPort
+	proxyMu.Unlock()
+	if reg, err := readProxyRegistry(); err == nil {
+		st.SysProxy = reg.Enable == 1 && reg.Server == fmt.Sprintf("127.0.0.1:%d", mp)
+	}
+	logSlowOp("proxy_status_now", start, time.Second, nil)
+	return st
 }
 
 func snapshotLocked() *ProxyStatus {
@@ -607,9 +624,6 @@ func snapshotLocked() *ProxyStatus {
 		cp := make([]int64, n)
 		copy(cp, downSamples)
 		st.Samples = cp
-	}
-	if reg, err := readProxyRegistry(); err == nil {
-		st.SysProxy = reg.Enable == 1 && reg.Server == fmt.Sprintf("127.0.0.1:%d", mixedPort)
 	}
 	if coreMgr != nil && coreMgr.Running() {
 		st.Running = true
@@ -807,8 +821,10 @@ func (a *App) ProbeDelay(node string) (int, error) {
 
 // Disconnect 断开：如系统代理由本程序接管则先还原，再停内核。
 func (a *App) Disconnect() *ProxyStatus {
+	start := time.Now()
 	a.restoreSystemProxyIfOwned()
 	st, _ := a.StopProxy()
+	logSlowOp("disconnect", start, 5*time.Second, nil)
 	return st
 }
 

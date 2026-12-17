@@ -5,6 +5,10 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	"os"
+	goruntime "runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -23,12 +27,42 @@ type trayItems struct {
 	quit      *systray.MenuItem
 }
 
-var tray trayItems
+// trayViewState 是托盘菜单与提示文本的不可变渲染快照，用于差量更新（H3）。
+type trayViewState struct {
+	statusTitle string
+	toggleTitle string
+	sysChecked  bool
+	tooltip     string
+}
 
-// startTray 在独立 goroutine 里跑托盘消息循环，失败不影响主窗口。
+var (
+	tray trayItems
+
+	trayShowBusy      atomic.Bool
+	trayToggleBusy    atomic.Bool
+	traySysProxyBusy  atomic.Bool
+	trayAutostartBusy atomic.Bool
+	trayQuitting      atomic.Bool
+
+	trayRefreshCh = make(chan struct{}, 1)
+
+	trayCacheMu   sync.Mutex
+	trayLastView  trayViewState
+	trayHasCached bool
+)
+
+// startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
+// Win32 CreateWindowExW / GetMessageW 与创建线程强绑定，缺少 LockOSThread 会导致
+// Go 调度器迁移 goroutine 后托盘左右键永久失灵。
 func (a *App) startTray() {
 	go func() {
-		defer func() { _ = recover() }()
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+		defer func() {
+			if r := recover(); r != nil {
+				aiEvent("error", "tray_panic", map[string]any{"panic": fmt.Sprint(r)})
+			}
+		}()
 		systray.Run(a.onTrayReady, func() {})
 	}()
 }
@@ -37,6 +71,10 @@ func (a *App) onTrayReady() {
 	systray.SetIcon(trayIcon)
 	systray.SetTitle("vpsladder")
 	systray.SetTooltip("vpsladder · 未连接")
+	// 左键单击托盘图标直接异步唤起主窗口（绝不阻塞 wndProc），右键照常弹出菜单
+	systray.SetOnTapped(func() {
+		a.trayShowWindowAsync()
+	})
 
 	tray.show = systray.AddMenuItem("显示窗口", "打开主界面")
 	tray.status = systray.AddMenuItem("未连接", "")
@@ -48,17 +86,39 @@ func (a *App) onTrayReady() {
 	systray.AddSeparator()
 	tray.quit = systray.AddMenuItem("退出", "退出并停止代理")
 
+	trayCacheMu.Lock()
+	trayLastView = trayViewState{
+		statusTitle: "未连接",
+		toggleTitle: "启动代理",
+		sysChecked:  false,
+		tooltip:     "vpsladder · 未连接",
+	}
+	trayHasCached = true
+	trayCacheMu.Unlock()
+
 	go a.trayLoop()
 }
 
-const trayActionCooldown = 1500 * time.Millisecond
+const (
+	trayActionCooldown  = 1500 * time.Millisecond
+	trayRefreshInterval = 2 * time.Second
+)
 
 func trayCooldownAllow(last, now time.Time, cooldown time.Duration) bool {
 	return last.IsZero() || now.Sub(last) >= cooldown
 }
 
+func requestTrayRefresh() {
+	select {
+	case trayRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// trayLoop 仅做非阻塞事件分发与节流差量刷新（H2/H3/H4），绝不在此 goroutine 同步执行
+// WindowShow、StartProxy（可能含 12s TUN 自检）、Disconnect 或注册表写操作。
 func (a *App) trayLoop() {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(trayRefreshInterval)
 	defer ticker.Stop()
 	var (
 		lastToggle    time.Time
@@ -68,40 +128,109 @@ func (a *App) trayLoop() {
 	for {
 		select {
 		case <-tray.show.ClickedCh:
-			if a.ctx != nil {
-				runtime.WindowShow(a.ctx)
-			}
+			a.trayShowWindowAsync()
 		case <-tray.toggle.ClickedCh:
-			if !trayCooldownAllow(lastToggle, time.Now(), trayActionCooldown) {
+			now := time.Now()
+			if !trayCooldownAllow(lastToggle, now, trayActionCooldown) {
 				continue
 			}
-			a.trayToggleProxy()
-			a.trayRefresh()
-			lastToggle = time.Now()
+			lastToggle = now
+			a.trayToggleProxyAsync()
 		case <-tray.sysProxy.ClickedCh:
-			if !trayCooldownAllow(lastSysProxy, time.Now(), trayActionCooldown) {
+			now := time.Now()
+			if !trayCooldownAllow(lastSysProxy, now, trayActionCooldown) {
 				continue
 			}
-			a.trayToggleSysProxy()
-			a.trayRefresh()
-			lastSysProxy = time.Now()
+			lastSysProxy = now
+			a.trayToggleSysProxyAsync()
 		case <-tray.autostart.ClickedCh:
-			if !trayCooldownAllow(lastAutostart, time.Now(), trayActionCooldown) {
+			now := time.Now()
+			if !trayCooldownAllow(lastAutostart, now, trayActionCooldown) {
 				continue
 			}
-			a.trayToggleAutostart()
-			lastAutostart = time.Now()
+			lastAutostart = now
+			a.trayToggleAutostartAsync()
 		case <-tray.quit.ClickedCh:
-			a.quitting = true
-			if a.ctx != nil {
-				runtime.Quit(a.ctx)
-			}
-			systray.Quit()
+			a.trayQuitAsync()
 			return
+		case <-trayRefreshCh:
+			a.trayRefresh()
 		case <-ticker.C:
 			a.trayRefresh()
 		}
 	}
+}
+
+func (a *App) trayShowWindowAsync() {
+	if a.ctx == nil || !trayShowBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer trayShowBusy.Store(false)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = recover() }()
+			runtime.WindowUnminimise(a.ctx)
+			runtime.WindowShow(a.ctx)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			writeHangStackDump("tray_show_window_timeout")
+		}
+	}()
+}
+
+func (a *App) trayToggleProxyAsync() {
+	if !trayToggleBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer trayToggleBusy.Store(false)
+		defer requestTrayRefresh()
+		a.trayToggleProxy()
+	}()
+}
+
+func (a *App) trayToggleSysProxyAsync() {
+	if !traySysProxyBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer traySysProxyBusy.Store(false)
+		defer requestTrayRefresh()
+		a.trayToggleSysProxy()
+	}()
+}
+
+func (a *App) trayToggleAutostartAsync() {
+	if !trayAutostartBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer trayAutostartBusy.Store(false)
+		a.trayToggleAutostart()
+	}()
+}
+
+func (a *App) trayQuitAsync() {
+	if !trayQuitting.CompareAndSwap(false, true) {
+		return
+	}
+	a.quitting = true
+	go func() {
+		if a.ctx != nil {
+			runtime.Quit(a.ctx)
+		}
+		// 若主窗口/WebView2 线程卡死导致 runtime.Quit 无法退出，4 秒后留栈并强制安全停代理退出
+		time.Sleep(4 * time.Second)
+		writeHangStackDump("tray_quit_timeout")
+		a.restoreSystemProxyIfOwned()
+		_, _ = a.StopProxy()
+		os.Exit(0)
+	}()
+	systray.Quit()
 }
 
 func (a *App) trayToggleProxy() {
@@ -120,33 +249,28 @@ func (a *App) trayToggleProxy() {
 func (a *App) trayToggleSysProxy() {
 	st := a.ProxyStatusNow()
 	if st == nil || !st.Running {
-		tray.sysProxy.Uncheck()
+		trayCacheMu.Lock()
+		changed := !trayHasCached || trayLastView.sysChecked
+		trayLastView.sysChecked = false
+		trayCacheMu.Unlock()
+		if changed && tray.sysProxy != nil {
+			tray.sysProxy.Uncheck()
+		}
 		return
 	}
 	_ = a.SetSystemProxy(!st.SysProxy)
 }
 
-func (a *App) trayRefresh() {
-	defer func() { _ = recover() }()
-	if tray.status == nil {
-		return
-	}
-	st := a.ProxyStatusNow()
+func buildTrayViewState(st *ProxyStatus) trayViewState {
 	if st == nil || !st.Running {
-		tray.status.SetTitle("未连接")
-		tray.toggle.SetTitle("启动代理")
-		tray.sysProxy.Uncheck()
-		systray.SetTooltip("vpsladder · 未连接")
-		return
+		return trayViewState{
+			statusTitle: "未连接",
+			toggleTitle: "启动代理",
+			sysChecked:  false,
+			tooltip:     "vpsladder · 未连接",
+		}
 	}
 	title := fmt.Sprintf("↓ %s/s  ↑ %s/s", humanBytes(st.Down), humanBytes(st.Up))
-	tray.status.SetTitle(title)
-	tray.toggle.SetTitle("停止代理")
-	if st.SysProxy {
-		tray.sysProxy.Check()
-	} else {
-		tray.sysProxy.Uncheck()
-	}
 	modeLabel := "智能分流"
 	if st.RouteMode == "global" {
 		modeLabel = "全局"
@@ -158,7 +282,49 @@ func (a *App) trayRefresh() {
 	if st.Profile != "" {
 		label = fmt.Sprintf("%s (%s)", st.Profile, st.Node)
 	}
-	systray.SetTooltip(fmt.Sprintf("vpsladder · %s\n%s · %s", title, label, modeLabel))
+	return trayViewState{
+		statusTitle: title,
+		toggleTitle: "停止代理",
+		sysChecked:  st.SysProxy,
+		tooltip:     fmt.Sprintf("vpsladder · %s\n%s · %s", title, label, modeLabel),
+	}
+}
+
+// trayRefresh 仅在菜单文案、勾选或提示发生实际变化时才调用 Win32 systray 更新接口，
+// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3）。
+func (a *App) trayRefresh() {
+	defer func() { _ = recover() }()
+	if tray.status == nil {
+		return
+	}
+	start := time.Now()
+	st := a.ProxyStatusNow()
+	next := buildTrayViewState(st)
+
+	trayCacheMu.Lock()
+	prev := trayLastView
+	had := trayHasCached
+	trayLastView = next
+	trayHasCached = true
+	trayCacheMu.Unlock()
+
+	if !had || prev.statusTitle != next.statusTitle {
+		tray.status.SetTitle(next.statusTitle)
+	}
+	if !had || prev.toggleTitle != next.toggleTitle {
+		tray.toggle.SetTitle(next.toggleTitle)
+	}
+	if !had || prev.sysChecked != next.sysChecked {
+		if next.sysChecked {
+			tray.sysProxy.Check()
+		} else {
+			tray.sysProxy.Uncheck()
+		}
+	}
+	if !had || prev.tooltip != next.tooltip {
+		systray.SetTooltip(next.tooltip)
+	}
+	logSlowOp("tray_refresh", start, time.Second, nil)
 }
 
 func humanBytes(n int64) string {
