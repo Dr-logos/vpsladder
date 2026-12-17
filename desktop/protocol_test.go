@@ -203,4 +203,8 @@ func TestProtocolSwitchFrontendAntiSnapBackGuards(t *testing.T) {
 	if !strings.Contains(appJS, "window.vpsladderProfileProtocols") {
 		t.Error("app.js 缺少 vpsladderProfileProtocols 导出")
 	}
+	html := read(filepath.Join("frontend", "dist", "index.html"))
+	if strings.Contains(html, "proxySwitch") || strings.Contains(proxyJS, "proxySwitch") {
+		t.Error("已改为下拉即选即切，不应再残留冗余的 proxySwitch 切换按钮")
+	}
 }

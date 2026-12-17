@@ -15,7 +15,6 @@
     total: $('proxyTotal'),
     uptime: $('proxyUptime'),
     nodeSel: $('proxyNode'),
-    switchBtn: $('proxySwitch'),
     routeMode: $('routeMode'),
     sysProxy: $('sysProxy'),
     tunMode: $('tunMode'),
@@ -195,9 +194,6 @@
         lastRenderedNode = effectiveNode;
         el.nodeSel.disabled = !profileName || (hasAvail && avail.length === 0);
       }
-      if (el.switchBtn && !busy && !switchingNode) {
-        el.switchBtn.disabled = !profileName || (hasAvail && avail.length <= 1);
-      }
     }
     el.sysProxy.checked = !!st.sysProxy;
     el.sysProxy.disabled = !running || !!st.tunMode;
@@ -310,7 +306,6 @@
     const prev = lastRenderedNode;
     switchingNode = true;
     if (el.nodeSel) el.nodeSel.disabled = true;
-    if (el.switchBtn) el.switchBtn.disabled = true;
     try {
       if (running) {
         const st = await a.SwitchProxyNode(want);
@@ -331,14 +326,8 @@
     } finally {
       switchingNode = false;
       if (el.nodeSel) el.nodeSel.disabled = false;
-      if (el.switchBtn) el.switchBtn.disabled = false;
       refresh();
     }
-  }
-
-  async function switchNode() {
-    if (!el.nodeSel) return;
-    await applyProtocolSelection(el.nodeSel.value);
   }
 
   async function toggleSysProxy() {
@@ -491,7 +480,6 @@
   }
 
   el.toggle.addEventListener('click', toggle);
-  el.switchBtn.addEventListener('click', switchNode);
   if (el.nodeSel) {
     el.nodeSel.addEventListener('change', () => {
       applyProtocolSelection(el.nodeSel.value);
