@@ -31,7 +31,7 @@
         <div class="card-head">
           <h2>我的节点</h2>
           <div class="head-actions">
-            <button id="probeAll" class="ghost icon" type="button" title="测当前运行节点的协议延迟">⏱</button>
+            <button id="probeAll" class="ghost icon" type="button" title="测全部节点延迟（无需启动本地代理）">⏱</button>
             <button id="newNodeBtn" class="primary small" type="button" title="新建节点">＋</button>
           </div>
         </div>
@@ -40,6 +40,7 @@
         </div>
         <div class="nodes-foot">
           <button id="refresh" class="ghost icon" type="button" title="刷新节点列表">⟳</button>
+          <span id="probeTime" class="probe-time"></span>
         </div>
       </aside>
 
@@ -82,7 +83,7 @@
                 <span class="switch"><input id="tunMode" type="checkbox" /><span class="knob"></span></span>
                 <span>TUN 模式</span>
               </label>
-              <button id="proxyDelay" class="ghost" type="button">测延迟</button>
+              <button id="proxyDelay" class="ghost" type="button" title="测当前节点延迟（无需启动本地代理）">测延迟</button>
             </div>
             <div id="proxyMsg" class="sc-time"></div>
 

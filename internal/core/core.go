@@ -61,7 +61,11 @@ func New(dir string) (*Manager, error) {
 	return &Manager{dir: dir, config: filepath.Join(dir, "client.json")}, nil
 }
 
-// Dir 返回内核目录。
+// Dir 返回内核目录（位于受 ACL 保护的数据目录下）。
+func (m *Manager) Dir() string {
+	return m.dir
+}
+
 // RulePaths 返回离线分流规则集落盘路径（geosite-cn.srs、geoip-cn.srs）。
 func (m *Manager) RulePaths() (geosite, geoip string) {
 	rulesDir := filepath.Join(m.dir, "rules")
@@ -102,6 +106,13 @@ func (m *Manager) Ensure() (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.ensureLocked()
+}
+
+// EnsureExecutable 仅校验并按需解出 sing-box.exe（不触碰规则集、wintun.dll 或运行中进程），供独立测速内核复用。
+func (m *Manager) EnsureExecutable() (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ensureExeLocked()
 }
 
 var (
@@ -178,6 +189,10 @@ func (m *Manager) ensureLocked() (string, error) {
 	if err := m.ensureAssetsLocked(); err != nil {
 		return "", err
 	}
+	return m.ensureExeLocked()
+}
+
+func (m *Manager) ensureExeLocked() (string, error) {
 	target := filepath.Join(m.dir, "sing-box.exe")
 	stampFile := filepath.Join(m.dir, "core.ver")
 	wantStamp := embeddedStamp()

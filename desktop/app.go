@@ -192,7 +192,9 @@ func (a *App) deploy(req service.Request) (*service.Result, error) {
 				targetName = req.Host
 			}
 		}
-		a.restartActiveProfileAfterMutation(targetName)
+		if restartErr := a.restartActiveProfileAfterMutation(targetName); restartErr != nil {
+			result.Warnings = append(result.Warnings, restartErr.Error())
+		}
 		result.Profile = redactProfile(result.Profile)
 	}
 	return result, nil
@@ -589,7 +591,9 @@ func (a *App) RotateNodeCredentials(nodeName string) (*service.Result, error) {
 	}
 	if res != nil {
 		// UX-14：主凭据已轮换，若当前本地代理正运行该节点，自动平滑重启加载新 UUID / HY2 口令
-		a.restartActiveProfileAfterMutation(nodeName)
+		if restartErr := a.restartActiveProfileAfterMutation(nodeName); restartErr != nil {
+			res.Warnings = append(res.Warnings, restartErr.Error())
+		}
 		res.Profile = redactProfile(res.Profile)
 	}
 	aiEvent("info", "rotate_credentials", map[string]any{"profile": nodeName})

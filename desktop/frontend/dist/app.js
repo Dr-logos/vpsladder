@@ -76,6 +76,7 @@
     files: $('files'),
     history: $('history'),
     refresh: $('refresh'),
+    probeTime: $('probeTime'),
     selfcheckBtn: $('selfcheckBtn'),
     settingsBtn: $('settingsBtn'),
     settingsDrawer: $('settingsDrawer'),
@@ -461,6 +462,7 @@
     await loadHistory();
     runSelfCheck();
     if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
+    await surfaceLocalProxyWarnings(result);
   }
 
   function fail(e) {
@@ -534,6 +536,20 @@
       els.files.appendChild(d);
     });
     (res.warnings || []).forEach((w) => log('warn', w));
+  }
+
+  async function surfaceLocalProxyWarnings(res) {
+    const warns = (res && Array.isArray(res.warnings))
+      ? res.warnings.filter((w) => typeof w === 'string' && w.indexOf('本地代理') !== -1)
+      : [];
+    if (!warns.length) return;
+    const text = warns.join('；');
+    if (window.vpsladderProxyNotice) window.vpsladderProxyNotice(text, 'var(--err)', 10000);
+    await showModal({
+      title: '远端已更新，请注意本地代理状态',
+      html: warns.map((w) => `<p>${esc(w)}</p>`).join(''),
+      buttons: [{ label: '知道了', value: null, primary: true }],
+    });
   }
 
   /* ---------------- 预演 ---------------- */
@@ -642,6 +658,8 @@
 
   let runningProfileName = '';
   let selectedProfileName = '';
+  let probingAll = false;
+  let profilePlans = {};
 
   function resolvePreferredProfile(names, currentSelected, runningProf, lastProf) {
     if (!names || !names.length) return '';
@@ -691,20 +709,25 @@
       return;
     }
     els.history.innerHTML = '';
+    profilePlans = {};
     list.forEach((p) => {
       const name = p.connection.name;
+      profilePlans[name] = p.plan || {};
       const isImported = p.source === 'link';
       const item = document.createElement('div');
       item.className = 'node-item';
       item.dataset.profile = name;
-      const lat = latencyFor(name);
       const badge = isImported
         ? '<span class="badge-import">导入</span>'
         : (p.attached ? '<span class="badge-attach">挂接</span>' : '');
       const sub = isImported ? esc(p.connection.host) : `${esc(p.connection.host)}:${p.connection.ssh_port || 22}`;
       item.innerHTML = `
-        <span class="node-text"><span class="node-name-row"><span class="node-dot" aria-hidden="true"></span><b>${esc(name)}</b>${badge}</span><small>${sub}</small></span>
-        <span class="node-lat ${lat.cls}">${lat.text}</span>`;
+        <span class="node-text"><span class="node-name-row"><span class="node-dot" aria-hidden="true"></span><b>${esc(name)}</b>${badge}</span><small>${sub}</small></span>`;
+
+      const latEl = document.createElement('span');
+      latEl.className = 'node-lat';
+      renderLatBadge(latEl, name, p.plan || {});
+      item.appendChild(latEl);
 
       const more = document.createElement('button');
       more.className = 'ghost more';
@@ -723,72 +746,130 @@
     });
     syncNodeHighlights();
   }
-  // 节点延迟：按节点分别保留最近一次测速结果，避免切换或单测清空其它节点缓存（UX-10）
-  function latencyFor(name) {
-    const map = window.vpsladderDelayMap || {};
-    const d = map[name];
-    if (!d) return { text: '—', cls: '' };
-    const cur = d.now || '';
-    const ms = d.items ? d.items[cur] : null;
-    if (ms == null) return { text: '—', cls: '' };
-    if (ms < 0) return { text: '超时', cls: 'bad' };
-    // 到美西的物理往返就有 200ms，阈值按这条线的实际情况定
-    const cls = ms < 320 ? 'ok' : (ms < 700 ? 'warn' : 'bad');
-    return { text: ms + 'ms', cls };
+
+  function latencyColorClass(ms) {
+    if (ms == null || ms < 0) return 'bad';
+    if (ms < 320) return 'ok';
+    if (ms < 700) return 'warn';
+    return 'bad';
   }
 
+  // 纯 DOM 渲染单节点的分协议延迟徽标（HY2 / R），避免 innerHTML 注入并清晰区分超时与未测
+  function renderLatBadge(el, name, plan) {
+    if (!el) return;
+    el.textContent = '';
+    const map = window.vpsladderDelayMap || {};
+    const entry = map[name];
+    const hasHy2 = !!(plan && plan.use_hy2);
+    const hasReality = !!(plan && plan.use_reality);
+    if (!entry || !entry.values) {
+      const dash = document.createElement('span');
+      dash.className = 'lat-chip dim';
+      dash.textContent = '—';
+      el.appendChild(dash);
+      el.title = (!hasHy2 && !hasReality) ? '无可用协议' : '点击顶部 ⏱ 测全部节点延迟';
+      return;
+    }
+
+    const vals = entry.values;
+    const rows = [];
+    if (vals.hy2) rows.push({ key: 'hy2', short: 'HY2', full: 'Hysteria2', item: vals.hy2 });
+    if (vals.reality) rows.push({ key: 'reality', short: 'R', full: 'VLESS-REALITY', item: vals.reality });
+
+    if (!rows.length) {
+      const dash = document.createElement('span');
+      dash.className = 'lat-chip dim';
+      dash.textContent = '—';
+      el.appendChild(dash);
+      el.title = (entry.error || '无可用协议') + (entry.testedAt ? `（测速 ${entry.testedAt}）` : '');
+      return;
+    }
+
+    const tipParts = [];
+    rows.forEach((r) => {
+      const chip = document.createElement('span');
+      const ok = !!(r.item && r.item.ok && r.item.delayMs > 0);
+      chip.className = 'lat-chip ' + (ok ? latencyColorClass(r.item.delayMs) : 'bad');
+
+      const tag = document.createElement('span');
+      tag.className = 'lat-tag';
+      tag.textContent = r.short;
+      const val = document.createElement('span');
+      val.textContent = ok ? (r.item.delayMs + 'ms') : '超时';
+
+      chip.appendChild(tag);
+      chip.appendChild(val);
+      el.appendChild(chip);
+      tipParts.push(`${r.full}: ${ok ? (r.item.delayMs + 'ms') : (r.item && r.item.error ? r.item.error : '超时')}`);
+    });
+    el.title = tipParts.join(' / ') + (entry.testedAt ? ` · 测速 ${entry.testedAt}` : '');
+  }
+
+  function refreshRenderedLatencies() {
+    if (!els.history) return;
+    const nodes = els.history.querySelectorAll('.node-item');
+    nodes.forEach((item) => {
+      const name = item.dataset.profile || '';
+      const latEl = item.querySelector('.node-lat');
+      if (latEl && name) {
+        renderLatBadge(latEl, name, profilePlans[name] || {});
+      }
+    });
+  }
+
+  function applyLatencyPayload(res) {
+    if (!res || !Array.isArray(res.values)) return;
+    const grouped = {};
+    res.values.forEach((v) => {
+      if (!v || !v.profile) return;
+      if (!grouped[v.profile]) {
+        grouped[v.profile] = { testedAt: res.testedAt || '', values: {}, error: '' };
+      }
+      if (v.protocol === 'hy2' || v.protocol === 'reality') {
+        grouped[v.profile].values[v.protocol] = {
+          delayMs: v.delayMs,
+          ok: !!v.ok,
+          error: v.error || '',
+        };
+      } else if (v.error) {
+        grouped[v.profile].error = v.error;
+      }
+    });
+    window.vpsladderDelayMap = window.vpsladderDelayMap || {};
+    Object.keys(grouped).forEach((name) => {
+      window.vpsladderDelayMap[name] = grouped[name];
+    });
+    if (els.probeTime && res.testedAt) {
+      els.probeTime.textContent = '测速 ' + res.testedAt;
+      els.probeTime.title = '最近一次延迟测量时间：' + res.testedAt;
+    }
+    refreshRenderedLatencies();
+  }
+
+  // 全节点无代理测速：使用后端一次性临时测速内核，绝不启动/停止/切换正式代理
   async function probeAllDelays() {
     const a = api();
-    if (!a || !a.ProbeAllDelays) return;
+    if (!a || !a.ProbeAllProfileLatencies || probingAll) return;
+    probingAll = true;
     const btn = els.probeAll;
     if (btn) { btn.disabled = true; btn.textContent = '…'; }
     try {
-      // 代理没开时优先启动当前选中 / 上次使用的节点，而非写死首个节点（UX-08）
-      const st0 = await a.ProxyStatusNow();
-      if (!st0.running) {
-        const list = (await a.ListProfiles()) || [];
-        const names = list.map((p) => p.connection.name);
-        const lastProf = (st0 && st0.lastProfile) || (a.LastProfile ? await a.LastProfile() : '');
-        const name = resolvePreferredProfile(names, selectedProfileName, '', lastProf);
-        if (!name) throw new Error('还没有节点，先部署一个');
-        const started = await a.StartProxy(name);
-        if (!started || !started.running) throw new Error('代理启动失败');
-        selectedProfileName = name;
-        runningProfileName = name;
-        if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
-      }
-
-      // 内核刚起来时 API 可能还没就绪，重试几次
-      let items = null;
-      let lastErr = null;
-      for (let i = 0; i < 8; i++) {
-        try {
-          items = await a.ProbeAllDelays();
-          break;
-        } catch (e) {
-          lastErr = e;
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-      }
-      if (!items) throw lastErr || new Error('测速失败');
-
-      const st = await a.ProxyStatusNow();
-      const targetProf = (st && st.profile) ? st.profile : (selectedProfileName || firstProfile);
-      window.vpsladderDelayMap = window.vpsladderDelayMap || {};
-      window.vpsladderDelayMap[targetProf] = {
-        now: st ? st.node : '',
-        items: items || {},
-      };
+      const res = await a.ProbeAllProfileLatencies();
+      applyLatencyPayload(res);
     } catch (e) {
-      log('err', '延迟检查失败：' + String(e));
+      const msg = String(e && e.message ? e.message : e);
+      log('err', '全节点延迟检查失败：' + msg);
+      if (window.vpsladderProxyNotice) {
+        window.vpsladderProxyNotice(msg, 'var(--warn, #f0b429)', 8000);
+      }
       showModal({
-        title: '延迟检查失败',
-        html: `<p>${esc(String(e && e.message ? e.message : e))}</p><p class="dim">此按钮用于测试当前运行节点的协议延迟；点「启动」后再试。</p>`,
+        title: '无法测量全部节点延迟',
+        html: `<p>${esc(msg)}</p>`,
         buttons: [{ label: '知道了', value: true, primary: true }],
       });
     } finally {
+      probingAll = false;
       if (btn) { btn.disabled = false; btn.textContent = '⏱'; }
-      await loadHistory();
     }
   }
 
@@ -1541,6 +1622,7 @@
       renderResult(res);
       await loadHistory();
       if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
+      await surfaceLocalProxyWarnings(res);
     } catch (e) {
       setProgress(0, '轮换失败', 'bad');
       log('err', String(e));
@@ -1699,6 +1781,7 @@
       renderResult(res);
       await loadHistory();
       if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
+      await surfaceLocalProxyWarnings(res);
     } catch (e) {
       setProgress(0, '刷新失败', 'bad');
       log('err', String(e));
@@ -2341,6 +2424,7 @@
   window.vpsladderSelfCheck = runSelfCheck;
   window.vpsladderProfiles = () => firstProfile;
   window.vpsladderModal = showModal;
+  window.vpsladderApplyLatencies = applyLatencyPayload;
 
   window.addEventListener('DOMContentLoaded', init);
   if (document.readyState !== 'loading') init();

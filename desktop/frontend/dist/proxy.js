@@ -33,7 +33,9 @@
   let busy = false;
   let samples = [];
   let delayText = '';
+  let delayProfile = '';
   let delayOk = true;
+  let probingSingle = false;
   let stickyMsg = '';
   let stickyColor = '';
   let stickyUntil = 0;
@@ -112,12 +114,18 @@
 
   function render(st) {
     if (!st) return;
-    if (!st.running) delayText = '';
     running = !!st.running;
     if (running && st.profile) {
       profileName = st.profile;
     } else if (!profileName && st.lastProfile) {
       profileName = st.lastProfile;
+    }
+    if (delayProfile && profileName && delayProfile !== profileName) {
+      delayText = '';
+      delayProfile = '';
+    }
+    if (el.delayBtn && !probingSingle) {
+      el.delayBtn.disabled = !profileName;
     }
     el.toggle.textContent = running ? '停止' : '启动';
     el.toggle.classList.toggle('primary', !running);
@@ -283,19 +291,54 @@
 
   async function probeDelay() {
     const a = api();
-    if (!a || !running) return;
+    if (!a || probingSingle) return;
+    const target = profileName;
+    if (!target) {
+      showStickyMsg('还没有节点，先部署一个', 'var(--err)', 5000);
+      return;
+    }
+    probingSingle = true;
     el.delayBtn.disabled = true;
     el.delayBtn.textContent = '测试中…';
     try {
-      const ms = await a.ProbeDelay(el.nodeSel.value);
-      delayText = `${el.nodeSel.value} ${ms} ms`;
-      delayOk = true;
+      if (a.ProbeProfileLatencies) {
+        const res = await a.ProbeProfileLatencies(target);
+        if (window.vpsladderApplyLatencies) window.vpsladderApplyLatencies(res);
+        const vals = (res && Array.isArray(res.values)) ? res.values.filter((v) => v && v.profile === target) : [];
+        const parts = [];
+        let anyOK = false;
+        vals.forEach((v) => {
+          if (v.protocol !== 'hy2' && v.protocol !== 'reality') return;
+          const label = v.protocol === 'hy2' ? 'HY2' : 'R';
+          if (v.ok && v.delayMs > 0) {
+            parts.push(`${label} ${v.delayMs}ms`);
+            anyOK = true;
+          } else {
+            parts.push(`${label} 超时`);
+          }
+        });
+        delayProfile = target;
+        if (parts.length) {
+          delayText = parts.join(' · ');
+          delayOk = anyOK;
+        } else {
+          delayText = '无可用协议';
+          delayOk = false;
+        }
+      } else if (running && a.ProbeDelay) {
+        const ms = await a.ProbeDelay(el.nodeSel.value);
+        delayProfile = target;
+        delayText = `${el.nodeSel.value} ${ms} ms`;
+        delayOk = true;
+      } else {
+        throw new Error('测速接口未就绪');
+      }
     } catch (e) {
-      delayText = '延迟测试失败';
-      delayOk = false;
-      showStickyMsg(String(e && e.message ? e.message : e), 'var(--err)', 6000);
+      const msg = String(e && e.message ? e.message : e);
+      showStickyMsg(msg, 'var(--warn, #f0b429)', 7000);
     } finally {
-      el.delayBtn.disabled = false;
+      probingSingle = false;
+      el.delayBtn.disabled = !profileName;
       el.delayBtn.textContent = '测延迟';
       refresh();
     }
@@ -404,6 +447,7 @@
     refresh();
   };
   window.vpsladderProxyRefresh = refresh;
+  window.vpsladderProxyNotice = showStickyMsg;
 
   // 从节点列表点击节点：未运行时直接启动；运行中且为不同节点时平滑切换（UX-09）
   window.vpsladderStartProxy = async (name) => {

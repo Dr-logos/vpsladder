@@ -22,9 +22,10 @@ type Options struct {
 	APISecret   string // clash_api Bearer 鉴权口令（非空时写入 secret）
 	Default     string // 默认节点：hy2 / reality
 	RouteMode   string // rule（默认智能分流）| global（全局代理）
-	GeoSitePath string // 离线 geosite-cn.srs 路径（rule 模式启用国内域名分流）
-	GeoIPPath   string // 离线 geoip-cn.srs 路径（rule 模式启用国内 IP 分流）
-	EnableTUN   bool   // 是否启用 TUN 虚拟网卡入站（Windows 需管理员权限 + wintun.dll）
+	GeoSitePath    string   // 离线 geosite-cn.srs 路径（rule 模式启用国内域名分流）
+	GeoIPPath      string   // 离线 geoip-cn.srs 路径（rule 模式启用国内 IP 分流）
+	EnableTUN      bool     // 是否启用 TUN 虚拟网卡入站（Windows 需管理员权限 + wintun.dll）
+	ExcludeHostIPs []string // TUN 模式下额外排除的节点解析 IP（用于节点 Host 为域名时避免出站回环）
 }
 
 // NormalizeRouteMode 规范化分流模式，默认智能分流。
@@ -33,6 +34,63 @@ func NormalizeRouteMode(mode string) string {
 		return RouteModeGlobal
 	}
 	return RouteModeRule
+}
+
+func buildHy2Outbound(p model.Plan, tag string) map[string]any {
+	hy2TLS := map[string]any{
+		"enabled":     true,
+		"server_name": p.Host,
+		"alpn":        []string{"h3"},
+	}
+	if pin := p.Hy2.CertPinSHA256; pin != "" {
+		// 已固定服务端证书公钥指纹，关闭 insecure 防主动 MITM（SEC-02）
+		hy2TLS["insecure"] = false
+		hy2TLS["certificate_public_key_sha256"] = []string{pin}
+	} else {
+		hy2TLS["insecure"] = true
+	}
+	return map[string]any{
+		"type":          "hysteria2",
+		"tag":           tag,
+		"server":        p.Host,
+		"server_port":   p.Hy2.Port,
+		"password":      p.Hy2.Password,
+		"tcp_fast_open": true,
+		"tls":           hy2TLS,
+	}
+}
+
+func buildRealityOutbound(p model.Plan, tag string) map[string]any {
+	fp := p.Reality.Fingerprint
+	if fp == "" {
+		fp = "chrome"
+	}
+	ob := map[string]any{
+		"type":          "vless",
+		"tag":           tag,
+		"server":        p.Host,
+		"server_port":   p.Reality.Port,
+		"uuid":          p.Reality.UUID,
+		"tcp_fast_open": true,
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": p.Reality.SNI,
+			"utls":        map[string]any{"enabled": true, "fingerprint": fp},
+			"reality": map[string]any{
+				"enabled":    true,
+				"public_key": p.Reality.PublicKey,
+				"short_id":   p.Reality.ShortID,
+			},
+		},
+	}
+	flow := p.Reality.Flow
+	if flow == "" {
+		flow = "xtls-rprx-vision"
+	}
+	if flow != "none" {
+		ob["flow"] = flow
+	}
+	return ob
 }
 
 // BuildConfig 生成客户端运行配置：本地混合入站 + 可选 TUN 入站 + 节点选择器 + clash_api + 分流与 DNS。
@@ -53,60 +111,11 @@ func BuildConfig(p model.Plan, opt Options) ([]byte, error) {
 
 	if p.UseHy2 {
 		tags = append(tags, "hy2")
-		hy2TLS := map[string]any{
-			"enabled":     true,
-			"server_name": p.Host,
-			"alpn":        []string{"h3"},
-		}
-		if pin := p.Hy2.CertPinSHA256; pin != "" {
-			// 已固定服务端证书公钥指纹，关闭 insecure 防主动 MITM（SEC-02）
-			hy2TLS["insecure"] = false
-			hy2TLS["certificate_public_key_sha256"] = []string{pin}
-		} else {
-			hy2TLS["insecure"] = true
-		}
-		outbounds = append(outbounds, map[string]any{
-			"type":          "hysteria2",
-			"tag":           "hy2",
-			"server":        p.Host,
-			"server_port":   p.Hy2.Port,
-			"password":      p.Hy2.Password,
-			"tcp_fast_open": true,
-			"tls":           hy2TLS,
-		})
+		outbounds = append(outbounds, buildHy2Outbound(p, "hy2"))
 	}
 	if p.UseReality {
 		tags = append(tags, "reality")
-		fp := p.Reality.Fingerprint
-		if fp == "" {
-			fp = "chrome"
-		}
-		ob := map[string]any{
-			"type":          "vless",
-			"tag":           "reality",
-			"server":        p.Host,
-			"server_port":   p.Reality.Port,
-			"uuid":          p.Reality.UUID,
-			"tcp_fast_open": true,
-			"tls": map[string]any{
-				"enabled":     true,
-				"server_name": p.Reality.SNI,
-				"utls":        map[string]any{"enabled": true, "fingerprint": fp},
-				"reality": map[string]any{
-					"enabled":    true,
-					"public_key": p.Reality.PublicKey,
-					"short_id":   p.Reality.ShortID,
-				},
-			},
-		}
-		flow := p.Reality.Flow
-		if flow == "" {
-			flow = "xtls-rprx-vision"
-		}
-		if flow != "none" {
-			ob["flow"] = flow
-		}
-		outbounds = append(outbounds, ob)
+		outbounds = append(outbounds, buildRealityOutbound(p, "reality"))
 	}
 	if len(tags) == 0 {
 		return nil, fmt.Errorf("节点没有任何可用协议")
@@ -155,14 +164,32 @@ func BuildConfig(p model.Plan, opt Options) ([]byte, error) {
 			"fc00::/7",
 			"fe80::/10",
 		}
-		// 节点自身地址同样排除：本机可能还跑着别的代理客户端（如 hysteria）直连同一个 VPS，
-		// 它们的长连接一旦被 TUN 劫持再经代理转发，源端点变化会被服务端当作新连接而断开。
-		if ip := net.ParseIP(p.Host); ip != nil {
-			if v4 := ip.To4(); v4 != nil {
-				exclude = append(exclude, v4.String()+"/32")
-			} else {
-				exclude = append(exclude, ip.String()+"/128")
+		// 节点自身地址（含域名解析后的全部 IPv4/IPv6）同样排除：
+		// 1) 避免域名节点出站被 TUN 捕获形成路由回环；
+		// 2) 避免本机其他直连同一 VPS 的客户端长连接被 TUN 劫持而断开。
+		seenEx := make(map[string]bool, len(exclude)+4)
+		for _, c := range exclude {
+			seenEx[c] = true
+		}
+		appendExcludeIP := func(raw string) {
+			ip := net.ParseIP(raw)
+			if ip == nil {
+				return
 			}
+			var cidr string
+			if v4 := ip.To4(); v4 != nil {
+				cidr = v4.String() + "/32"
+			} else {
+				cidr = ip.String() + "/128"
+			}
+			if !seenEx[cidr] {
+				seenEx[cidr] = true
+				exclude = append(exclude, cidr)
+			}
+		}
+		appendExcludeIP(p.Host)
+		for _, extra := range opt.ExcludeHostIPs {
+			appendExcludeIP(extra)
 		}
 		inbounds = append(inbounds, map[string]any{
 			"type":                  "tun",
@@ -190,7 +217,7 @@ func BuildConfig(p model.Plan, opt Options) ([]byte, error) {
 
 	ipv4Only := opt.EnableTUN && !p.ListenIPv6
 	dnsCfg, defaultResolver := buildDNSSection(p.Host, hasGeoSite, ipv4Only)
-	routeCfg := buildRouteSection(useCNRules, hasGeoSite, hasGeoIP, opt.GeoSitePath, opt.GeoIPPath, defaultResolver)
+	routeCfg := buildRouteSection(useCNRules, hasGeoSite, hasGeoIP, opt.GeoSitePath, opt.GeoIPPath, defaultResolver, ipv4Only)
 
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn", "timestamp": true},
@@ -257,7 +284,7 @@ func buildDNSSection(host string, hasGeoSite, ipv4Only bool) (map[string]any, st
 	return dns, defaultResolver
 }
 
-func buildRouteSection(useCNRules, hasGeoSite, hasGeoIP bool, geoSitePath, geoIPPath, defaultResolver string) map[string]any {
+func buildRouteSection(useCNRules, hasGeoSite, hasGeoIP bool, geoSitePath, geoIPPath, defaultResolver string, rejectOverseasIPv6 bool) map[string]any {
 	rules := []any{
 		map[string]any{"action": "sniff", "timeout": "300ms"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
@@ -290,6 +317,16 @@ func buildRouteSection(useCNRules, hasGeoSite, hasGeoIP bool, geoSitePath, geoIP
 				"outbound": "direct",
 			})
 		}
+	}
+	if rejectOverseasIPv6 {
+		// IPv4-only 节点开启 TUN 时，本机双栈 Windows 若经路由器本地 DNS 拿到海外 AAAA 记录，
+		// 流量会进入 IPv6 TUN 并被 gVisor 本地完成 TCP 握手（取消 Happy Eyeballs IPv4 回退），
+		// 最终在无 IPv6 出口的 VPS 上黑洞/超时。在直连规则之后立即 reject 海外 IPv6，
+		// 既杜绝 IPv6 直连泄漏，又让客户端在 1ms 内通过 Happy Eyeballs 无缝回退到 IPv4 走代理。
+		rules = append(rules, map[string]any{
+			"ip_version": 6,
+			"action":     "reject",
+		})
 	}
 
 	route := map[string]any{

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -54,7 +55,39 @@ var (
 	mixedPort     = defaultMixedPort
 	apiPort       = defaultAPIPort
 	portAllocator = freePort
+
+	// 以下内部回调默认指向真实实现，仅在单元测试中用于构造确定性故障与回退场景（F1–F4）。
+	proxyStartCoreFn = func(a *App, name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+		return a.startProxyCore(name, allowTun)
+	}
+	proxyStopCoreFn = func(a *App) (*ProxyStatus, error) {
+		return a.stopProxyLockedOp()
+	}
+	proxySysOnFn = func(a *App) bool {
+		return a.SystemProxyOn()
+	}
+	proxySetSysFn = func(a *App, enable bool) error {
+		return a.SetSystemProxy(enable)
+	}
+	proxySnapshotFn = func(a *App) *ProxyStatus {
+		return a.ProxyStatusNow()
+	}
+	isAdminFn = isAdmin
 )
+
+// tunFallbackError 表示 TUN 自检失败后，watchdog 已将同一节点成功以普通模式重新拉起（F1）。
+type tunFallbackError struct {
+	profile string
+	cause   error
+}
+
+func (e *tunFallbackError) Error() string { return e.cause.Error() }
+func (e *tunFallbackError) Unwrap() error { return e.cause }
+
+func isTunFallbackError(err error) bool {
+	var target *tunFallbackError
+	return errors.As(err, &target)
+}
 
 // ProxyStatus 是给前端的运行状态快照。
 type ProxyStatus struct {
@@ -90,27 +123,54 @@ func (a *App) StartProxy(name string) (*ProxyStatus, error) {
 }
 
 func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
-	_, tunStarted, routeMode, err := a.startProxyCore(name, true)
+	st, tunStarted, routeMode, err := proxyStartCoreFn(a, name, true)
 	if err != nil {
 		aiEvent("error", "proxy_start_failed", map[string]any{"profile": name, "error": err.Error()})
 		return nil, err
 	}
 	if tunStarted {
+		wantNode := ""
+		if st != nil {
+			wantNode = st.Node
+		}
 		if err := a.runTunWatchdog(
 			routeMode,
 			tunHealthCheck,
-			func() { _, _ = a.stopProxyLockedOp() },
-			func() { _, _, _, _ = a.startProxyCore(name, false) },
+			func() { _, _ = proxyStopCoreFn(a) },
+			func() {
+				if wantNode != "" {
+					proxyMu.Lock()
+					currentNode = wantNode
+					proxyMu.Unlock()
+				}
+				_, _, _, _ = proxyStartCoreFn(a, name, false)
+			},
 		); err != nil {
-			return a.ProxyStatusNow(), err
+			// F1：检查回退重启后实际是否已在普通模式下正常运行，避免与 SwitchProxyProfile 的回滚逻辑互相打架
+			cur := proxySnapshotFn(a)
+			if cur != nil && cur.Running && cur.Profile != "" {
+				a.saveLastProfile(cur.Profile)
+				return cur, &tunFallbackError{profile: cur.Profile, cause: err}
+			}
+			return cur, err
 		}
-		a.saveLastProfile(name)
-		aiEvent("info", "proxy_started", map[string]any{"profile": name, "tun": true, "routeMode": routeMode})
-		return a.ProxyStatusNow(), nil
+		cur := proxySnapshotFn(a)
+		if cur != nil && cur.Profile != "" {
+			a.saveLastProfile(cur.Profile)
+		}
+		aiEvent("info", "proxy_started", map[string]any{"profile": cur.Profile, "tun": true, "routeMode": routeMode})
+		return cur, nil
 	}
-	a.saveLastProfile(name)
-	aiEvent("info", "proxy_started", map[string]any{"profile": name, "tun": false, "routeMode": routeMode})
-	return a.ProxyStatusNow(), nil
+	// F4：按实际运行的 st.Profile 记录 lastProfile，避免核心已运行其它节点时错写请求参数 name
+	actualProf := ""
+	if st != nil && st.Profile != "" {
+		actualProf = st.Profile
+	}
+	if actualProf != "" {
+		a.saveLastProfile(actualProf)
+	}
+	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "tun": false, "routeMode": routeMode})
+	return proxySnapshotFn(a), nil
 }
 
 // SwitchProxyProfile 在代理运行中一键平滑切换到另一台已保存节点（UX-09）：
@@ -119,44 +179,55 @@ func (a *App) SwitchProxyProfile(name string) (*ProxyStatus, error) {
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
 
-	proxyMu.Lock()
-	running := coreMgr != nil && coreMgr.Running()
-	prevProf := proxyProfile
-	proxyMu.Unlock()
+	curBefore := proxySnapshotFn(a)
+	running := curBefore != nil && curBefore.Running
+	prevProf := ""
+	if curBefore != nil {
+		prevProf = curBefore.Profile
+	}
 
 	if !running {
 		return a.startProxyLockedOp(name)
 	}
 	if prevProf == name {
-		return a.ProxyStatusNow(), nil
+		return curBefore, nil
 	}
 
-	wasSys := a.SystemProxyOn()
+	wasSys := proxySysOnFn(a)
 	// 仅停内核而不还原系统代理，尽量保持切换过程不触发无谓注册表抖动
-	_, _ = a.stopProxyLockedOp()
+	_, _ = proxyStopCoreFn(a)
 
 	st, err := a.startProxyLockedOp(name)
 	if err == nil {
-		if wasSys && !st.TunMode {
-			_ = a.SetSystemProxy(true)
-			st = a.ProxyStatusNow()
+		if wasSys && st != nil && !st.TunMode {
+			_ = proxySetSysFn(a, true)
+			st = proxySnapshotFn(a)
 		}
 		return st, nil
 	}
+	// F1：新节点已以非 TUN 正常运行（仅 TUN 自检回退），直接按新节点生效并提示用户，不再强行回滚旧节点
+	if isTunFallbackError(err) {
+		if wasSys {
+			_ = proxySetSysFn(a, true)
+		}
+		return proxySnapshotFn(a), fmt.Errorf("已切换到 %s（%v）", name, err)
+	}
 
-	// 新节点启动失败：尝试自动回滚到原节点，若回滚也失败则安全释放系统代理避免断网
+	// 新节点确实未能启动：尝试自动回滚到原节点，若回滚也失败则安全释放系统代理避免断网
 	if prevProf != "" {
-		if prevSt, rbErr := a.startProxyLockedOp(prevProf); rbErr == nil {
-			if wasSys && !prevSt.TunMode {
-				_ = a.SetSystemProxy(true)
+		prevSt, rbErr := a.startProxyLockedOp(prevProf)
+		if rbErr == nil || isTunFallbackError(rbErr) {
+			if wasSys && prevSt != nil && !prevSt.TunMode {
+				_ = proxySetSysFn(a, true)
 			}
-			return a.ProxyStatusNow(), fmt.Errorf("切换到 %s 失败（已自动回滚至 %s）：%w", name, prevProf, err)
+			return proxySnapshotFn(a), fmt.Errorf("切换到 %s 失败（已自动回滚至 %s）：%w", name, prevProf, err)
 		}
 	}
 	if wasSys {
-		a.restoreSystemProxyIfOwned()
+		// F3：已确认原系统代理由本程序接管，即使启动失败期间 mixedPort 曾顺延，也直接按备份还原
+		_ = proxySetSysFn(a, false)
 	}
-	return a.ProxyStatusNow(), fmt.Errorf("切换到 %s 失败：%w", name, err)
+	return proxySnapshotFn(a), fmt.Errorf("切换到 %s 失败：%w", name, err)
 }
 
 func (a *App) isProfileRunning(name string) bool {
@@ -169,29 +240,45 @@ func (a *App) isProfileRunning(name string) bool {
 }
 
 // restartActiveProfileAfterMutation 在覆盖部署或轮换主凭据更新了当前运行节点后，
-// 自动用最新凭据/端口平滑重启本地内核，并保留既有系统代理与 TUN 状态（UX-13 / UX-14）。
-func (a *App) restartActiveProfileAfterMutation(name string) {
+// 自动用最新凭据/端口平滑重启本地内核，并保留既有系统代理与 TUN 状态（UX-13 / UX-14 / F1–F3）。
+func (a *App) restartActiveProfileAfterMutation(name string) error {
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
 
-	proxyMu.Lock()
-	running := coreMgr != nil && coreMgr.Running() && proxyProfile == name
-	proxyMu.Unlock()
-	if !running {
-		return
+	curBefore := proxySnapshotFn(a)
+	if curBefore == nil || !curBefore.Running || curBefore.Profile != name {
+		return nil
 	}
-	wasSys := a.SystemProxyOn()
-	_, _ = a.stopProxyLockedOp()
+	wasSys := proxySysOnFn(a)
+	_, _ = proxyStopCoreFn(a)
 	st, err := a.startProxyLockedOp(name)
-	if err != nil {
-		if wasSys {
-			a.restoreSystemProxyIfOwned()
+	if err == nil {
+		if wasSys && st != nil && !st.TunMode {
+			_ = proxySetSysFn(a, true)
 		}
-		return
+		return nil
 	}
-	if wasSys && !st.TunMode {
-		_ = a.SetSystemProxy(true)
+	if isTunFallbackError(err) {
+		if wasSys {
+			_ = proxySetSysFn(a, true)
+		}
+		warn := fmt.Errorf("远端已更新，本地代理已切回普通模式（%v）", err)
+		proxyMu.Lock()
+		proxyErr = warn.Error()
+		proxyMu.Unlock()
+		aiEvent("warn", "proxy_restart_after_mutation_tun_fallback", map[string]any{"profile": name, "error": err.Error()})
+		return warn
 	}
+	if wasSys {
+		// F3：直接按备份还原自有系统代理，防止 mixedPort 顺延后无法还原
+		_ = proxySetSysFn(a, false)
+	}
+	msg := fmt.Errorf("远端已更新，但本地代理自动重启失败，请手动点击「启动」：%w", err)
+	proxyMu.Lock()
+	proxyErr = msg.Error()
+	proxyMu.Unlock()
+	aiEvent("error", "proxy_restart_after_mutation_failed", map[string]any{"profile": name, "error": err.Error()})
+	return msg
 }
 
 func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, string, error) {
@@ -232,15 +319,21 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 		return nil, false, "", fmt.Errorf("生成本地 API 鉴权令牌失败：%w", err)
 	}
 	preferNode := currentNode
+	var excludeHostIPs []string
+	if enableTun {
+		// 解析域名/已保存公网 IP 并加入 TUN route_exclude_address，避免域名节点出站回环
+		excludeHostIPs = collectProfileIPs(p, lookupHostIPs)
+	}
 	cfg, err := core.BuildConfig(p.Plan, core.Options{
-		MixedPort:   mixedPort,
-		APIPort:     apiPort,
-		APISecret:   apiSecret,
-		Default:     preferNode,
-		RouteMode:   routeMode,
-		GeoSitePath: gsPath,
-		GeoIPPath:   giPath,
-		EnableTUN:   enableTun,
+		MixedPort:      mixedPort,
+		APIPort:        apiPort,
+		APISecret:      apiSecret,
+		Default:        preferNode,
+		RouteMode:      routeMode,
+		GeoSitePath:    gsPath,
+		GeoIPPath:      giPath,
+		EnableTUN:      enableTun,
+		ExcludeHostIPs: excludeHostIPs,
 	})
 	if err != nil {
 		return nil, false, "", err
@@ -283,6 +376,16 @@ func (a *App) startProxyCore(name string, allowTun bool) (*ProxyStatus, bool, st
 	stopTraffic = cancel
 	go runTrafficLoop(ctx, cli)
 	go runConnLoop(ctx, cli)
+
+	if enableTun {
+		diag := collectTunNetworkDiag()
+		diag["profile"] = p.Connection.Name
+		diag["protocol"] = currentNode
+		diag["routeMode"] = routeMode
+		diag["ipv4Only"] = !p.Plan.ListenIPv6
+		diag["excludeIPs"] = len(excludeHostIPs)
+		aiEvent("info", "tun_start_diag", diag)
+	}
 
 	time.Sleep(700 * time.Millisecond)
 	return snapshotLocked(), enableTun, routeMode, nil
@@ -717,19 +820,32 @@ func (a *App) setRouteMode(mode string) (*ProxyStatus, error) {
 	activeRouteMode = mode
 	running := coreMgr != nil && coreMgr.Running()
 	prof := proxyProfile
+	prevNode := currentNode
 	proxyMu.Unlock()
 
 	if !running || prof == "" {
 		return a.ProxyStatusNow(), nil
 	}
-	wasSys := a.SystemProxyOn()
+	wasSys := proxySysOnFn(a)
 	_, _ = a.StopProxy()
+	if prevNode != "" {
+		proxyMu.Lock()
+		currentNode = prevNode
+		proxyMu.Unlock()
+	}
 	st, err := a.StartProxy(prof)
 	if err != nil {
-		return nil, err
+		if wasSys {
+			if isTunFallbackError(err) {
+				_ = proxySetSysFn(a, true)
+			} else {
+				_ = proxySetSysFn(a, false)
+			}
+		}
+		return a.ProxyStatusNow(), err
 	}
-	if wasSys {
-		_ = a.SetSystemProxy(true)
+	if wasSys && !st.TunMode {
+		_ = proxySetSysFn(a, true)
 		st = a.ProxyStatusNow()
 	}
 	return st, nil
@@ -747,7 +863,7 @@ func (a *App) SetTunMode(enable bool) (*ProxyStatus, error) {
 }
 
 func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
-	if enable && !isAdmin() {
+	if enable && !isAdminFn() {
 		return nil, fmt.Errorf("NEED_ADMIN:TUN 模式需要管理员权限以创建虚拟网卡（wintun）")
 	}
 	s := a.readSettings()
@@ -756,22 +872,68 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 		return nil, err
 	}
 
+	curBefore := proxySnapshotFn(a)
+	running := curBefore != nil && curBefore.Running
+	prof := ""
+	prevNode := ""
+	if curBefore != nil {
+		prof = curBefore.Profile
+		prevNode = curBefore.Node
+	}
+
 	proxyMu.Lock()
 	activeTunMode = enable
 	activeTunPending = false
-	running := coreMgr != nil && coreMgr.Running()
-	prof := proxyProfile
 	proxyMu.Unlock()
 
+	hadOwnSysProxy := false
 	if enable {
-		// TUN 已从系统底层接管流量，如当前开了自有 WinINET 系统代理则先释放避免双层代理
-		a.restoreSystemProxyIfOwned()
+		// 记录开启 TUN 前系统代理是否由本程序接管；仅当归本程序时先释放避免双层代理，
+		// 绝不触碰原本关闭或由其他代理软件（如 Hysteria 10811）接管的 WinINET 设置。
+		hadOwnSysProxy = proxySysOnFn(a)
+		if hadOwnSysProxy {
+			_ = proxySetSysFn(a, false)
+		}
 	}
 	if !running || prof == "" {
-		return a.ProxyStatusNow(), nil
+		return proxySnapshotFn(a), nil
 	}
 	_, _ = a.StopProxy()
-	return a.StartProxy(prof)
+	// 保留用户在切换 TUN 前已选定的出站协议（例如从 Hysteria2 切到 VLESS-REALITY 后再开 TUN）
+	if prevNode != "" {
+		proxyMu.Lock()
+		currentNode = prevNode
+		proxyMu.Unlock()
+	}
+	st, err := a.StartProxy(prof)
+	if err != nil && enable {
+		// 问题 B 对称恢复：TUN 自检失败回滚到普通模式后，若开启 TUN 前系统代理由本程序开启，
+		// 立即重新开启本程序系统代理，避免浏览器/Antigravity 因 WinINET 被留在关闭态而断网。
+		if hadOwnSysProxy && st != nil && st.Running && !st.TunMode {
+			if setErr := proxySetSysFn(a, true); setErr == nil {
+				st = proxySnapshotFn(a)
+				msg := fmt.Sprintf("%v（已自动恢复原系统代理）", err)
+				proxyMu.Lock()
+				proxyErr = msg
+				proxyMu.Unlock()
+				return st, fmt.Errorf("%s", msg)
+			} else {
+				msg := fmt.Sprintf("%v（原系统代理自动恢复失败，请手动重新打开「系统代理」：%v）", err, setErr)
+				proxyMu.Lock()
+				proxyErr = msg
+				proxyMu.Unlock()
+				return st, fmt.Errorf("%s", msg)
+			}
+		}
+		if !hadOwnSysProxy && st != nil && st.Running && !st.TunMode {
+			msg := fmt.Sprintf("%v（原有系统代理设置未被改动）", err)
+			proxyMu.Lock()
+			proxyErr = msg
+			proxyMu.Unlock()
+			return st, fmt.Errorf("%s", msg)
+		}
+	}
+	return st, err
 }
 
 // RelaunchAsAdmin 以管理员身份重启程序（支持重启后默认开启 TUN 模式）。

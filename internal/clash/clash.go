@@ -148,13 +148,41 @@ func (c *Client) Connections() ([]Connection, error) {
 	return out, nil
 }
 
+// Version 读取 clash_api /version，用于无 selector 的临时测速内核就绪检查。
+func (c *Client) Version(ctx context.Context) (string, error) {
+	req, err := c.newRequest(ctx, "GET", "/version", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("版本接口返回 HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", err
+	}
+	return payload.Version, nil
+}
+
 // Delay 触发一次节点延迟测试，返回毫秒。
 func (c *Client) Delay(node, targetURL string) (int, error) {
+	return c.DelayContext(context.Background(), node, targetURL)
+}
+
+// DelayContext 带上下文控制地触发一次节点延迟测试，返回毫秒。
+func (c *Client) DelayContext(ctx context.Context, node, targetURL string) (int, error) {
 	if targetURL == "" {
 		targetURL = "http://cp.cloudflare.com/generate_204"
 	}
 	path := fmt.Sprintf("/proxies/%s/delay?timeout=5000&url=%s", url.PathEscape(node), url.QueryEscape(targetURL))
-	req, err := c.newRequest(context.Background(), "GET", path, nil)
+	req, err := c.newRequest(ctx, "GET", path, nil)
 	if err != nil {
 		return 0, err
 	}

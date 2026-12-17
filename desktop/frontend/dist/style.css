@@ -62,7 +62,7 @@ body { overflow: hidden; }
 .layout {
   flex: 1;
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
+  grid-template-columns: 214px minmax(0, 1fr);
   gap: 8px;
   padding: 8px 10px 10px;
   min-height: 0;
@@ -630,10 +630,18 @@ button.small { padding: 5px 11px; font-size: 12px; border-radius: 7px; }
   margin-top: 8px;
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 6px;
   border-top: 1px solid var(--border-soft);
   padding-top: 8px;
+}
+.probe-time {
+  font-size: 10px;
+  color: #6b7688;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .nodes-foot .icon {
   width: 28px; height: 26px;
@@ -814,17 +822,27 @@ button.small { padding: 5px 11px; font-size: 12px; border-radius: 7px; }
 .nodes-bar .head-actions .icon:hover { opacity: 1; }
 .nodes-bar .head-actions .primary.small { padding: 3px 9px; font-size: 13px; }
 
-/* 节点卡右侧延迟徽标（三列 grid 第 2 列，不与第 3 列 ⋯ 重叠） */
+/* 节点卡右侧多协议延迟徽标（三列 grid 第 2 列，按协议分两行紧凑展示，不与第 3 列 ⋯ 重叠） */
 .node-lat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1px;
+  min-width: 56px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 10px;
+  line-height: 1.25;
   text-align: right;
   color: #6b7688;
   white-space: nowrap;
 }
-.node-lat.ok { color: var(--ok); }
-.node-lat.warn { color: var(--warn); }
-.node-lat.bad { color: var(--err); }
+.node-lat .lat-chip { display: inline-flex; align-items: baseline; gap: 3px; }
+.node-lat .lat-tag { font-size: 9px; opacity: .75; }
+.node-lat .ok, .node-lat.ok { color: var(--ok); }
+.node-lat .warn, .node-lat.warn { color: var(--warn); }
+.node-lat .bad, .node-lat.bad { color: var(--err); }
+.node-lat .dim { color: #6b7688; }
 .node-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .node-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .badge-import {
