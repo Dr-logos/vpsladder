@@ -13,9 +13,20 @@ import (
 
 // 关闭窗口时的行为
 const (
-	closeToTray = "tray"
-	closeQuit   = "quit"
+	closeToTray       = "tray"
+	closeQuit         = "quit"
+	maxTunNoticeCount = 3
 )
+
+func clampTunNoticeCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > maxTunNoticeCount {
+		return maxTunNoticeCount
+	}
+	return n
+}
 
 // settingsMu 串行化 settings.json 的读-改-写，防止异步协议自动回退与用户操作并发覆盖字段（R7）。
 var settingsMu sync.Mutex
@@ -24,6 +35,8 @@ type settings struct {
 	CloseAction             string            `json:"closeAction"`                       // tray | quit
 	RouteMode               string            `json:"routeMode"`                         // rule（默认智能分流）| global（全局代理）
 	TunMode                 bool              `json:"tunMode"`                           // TUN 虚拟网卡模式（需管理员）
+	TunNoticeCount          int               `json:"tunNoticeCount,omitempty"`          // 已确认的 TUN 风险提示次数（0–3）
+	NativeTrayMenu          bool              `json:"nativeTrayMenu,omitempty"`          // 可选回退：true 时恢复 Windows 原生托盘右键菜单
 	RestoreSysProxyOnTunOff bool              `json:"restoreSysProxyOnTunOff,omitempty"` // R1：开启 TUN 前是否由本程序接管系统代理，关闭/回滚 TUN 后对称恢复
 	LastProfile             string            `json:"lastProfile,omitempty"`             // 上次启动使用的节点名（UX-07）
 	Protocols               map[string]string `json:"protocols,omitempty"`               // 按节点保存首选协议：profileName -> "reality" | "hy2"
@@ -56,11 +69,13 @@ func (a *App) readSettingsUnlocked() settings {
 		s.CloseAction = closeToTray
 	}
 	s.RouteMode = core.NormalizeRouteMode(s.RouteMode)
+	s.TunNoticeCount = clampTunNoticeCount(s.TunNoticeCount)
 	return s
 }
 
 func (a *App) writeSettingsUnlocked(s settings) error {
 	s.RouteMode = core.NormalizeRouteMode(s.RouteMode)
+	s.TunNoticeCount = clampTunNoticeCount(s.TunNoticeCount)
 	path, err := a.settingsPath()
 	if err != nil {
 		return err
@@ -119,6 +134,22 @@ func (a *App) RouteMode() string { return a.readSettings().RouteMode }
 
 // TunMode 返回当前保存的 TUN 模式开关。
 func (a *App) TunMode() bool { return a.readSettings().TunMode }
+
+// TunNoticeCount 返回用户已确认的 TUN 风险提示次数（范围 0–3）。
+func (a *App) TunNoticeCount() int { return a.readSettings().TunNoticeCount }
+
+// ConfirmTunNotice 记录一次 TUN 风险提示确认（上限封顶为 3）；仅持有 settingsMu，不与 proxyOpMu 形成锁环。
+func (a *App) ConfirmTunNotice() (int, error) {
+	var next int
+	err := a.updateSettings(func(s *settings) {
+		s.TunNoticeCount = clampTunNoticeCount(s.TunNoticeCount + 1)
+		next = s.TunNoticeCount
+	})
+	if err != nil {
+		return 0, err
+	}
+	return next, nil
+}
 
 // IsAdmin 返回当前进程是否已具备管理员权限。
 func (a *App) IsAdmin() bool { return isAdmin() }

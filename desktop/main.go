@@ -14,7 +14,10 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
-const handoffFlag = "--handoff"
+const (
+	handoffFlag        = "--handoff"
+	nativeTrayMenuFlag = "--native-tray-menu"
+)
 
 func startHidden() bool {
 	for _, a := range os.Args[1:] {
@@ -25,21 +28,36 @@ func startHidden() bool {
 	return false
 }
 
+func forceNativeTrayMenuFlag() bool {
+	for _, a := range os.Args[1:] {
+		if a == nativeTrayMenuFlag {
+			return true
+		}
+	}
+	return false
+}
+
 // filterRelaunchArgs 跨 UAC 提权或自重启边界时仅按白名单透传已知参数（SEC-10 / C11）。
 func filterRelaunchArgs(args []string, addHandoff bool) []string {
 	hasMin := false
 	hasHandoff := addHandoff
+	hasNativeTray := false
 	for _, a := range args {
 		switch a {
 		case "--minimized":
 			hasMin = true
 		case handoffFlag:
 			hasHandoff = true
+		case nativeTrayMenuFlag:
+			hasNativeTray = true
 		}
 	}
 	var out []string
 	if hasMin {
 		out = append(out, "--minimized")
+	}
+	if hasNativeTray {
+		out = append(out, nativeTrayMenuFlag)
 	}
 	if hasHandoff {
 		out = append(out, handoffFlag)

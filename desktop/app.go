@@ -159,6 +159,7 @@ func (a *App) shutdown(_ context.Context) {
 	defer notifyTrayShutdownCompleted()
 	a.quitting.Store(true)
 	a.cancelLifecycle()
+	closeTrayPopupFn()
 	// 仅在系统代理确实由本程序接管时才还原，避免误关用户正在使用的其他代理软件
 	core.StopActiveProbe()
 	a.restoreSystemProxyIfOwned()

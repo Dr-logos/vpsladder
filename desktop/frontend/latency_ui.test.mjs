@@ -140,3 +140,24 @@ test('P4: 仅在运行中同节点协议实际变化时触发自检与标旧，O
     { running: true, profile: 'node-a', node: 'reality' }
   ), false);
 });
+
+test('UI-P1: TUN 风险确认仅在前三次开启时弹出，第四次直通，关闭与异常计数安全归一', () => {
+  assert.equal(ui.MAX_TUN_RISK_NOTICE_COUNT, 3);
+  assert.equal(ui.normalizeTunNoticeCount(undefined), 0);
+  assert.equal(ui.normalizeTunNoticeCount(-3), 0);
+  assert.equal(ui.normalizeTunNoticeCount(2.9), 2);
+  assert.equal(ui.normalizeTunNoticeCount(10), 3);
+
+  // 开启 TUN：第 1/2/3 次（count = 0/1/2）均弹出风险确认
+  assert.equal(ui.shouldShowTunRiskNotice(true, 0), true);
+  assert.equal(ui.shouldShowTunRiskNotice(true, 1), true);
+  assert.equal(ui.shouldShowTunRiskNotice(true, 2), true);
+
+  // 第四次起（count >= 3）跳过风险确认（UAC 与回滚弹窗由错误路径独立弹出）
+  assert.equal(ui.shouldShowTunRiskNotice(true, 3), false);
+  assert.equal(ui.shouldShowTunRiskNotice(true, 99), false);
+
+  // 关闭 TUN 永远不弹风险确认
+  assert.equal(ui.shouldShowTunRiskNotice(false, 0), false);
+  assert.equal(ui.shouldShowTunRiskNotice(false, 2), false);
+});

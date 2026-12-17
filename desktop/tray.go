@@ -20,6 +20,29 @@ import (
 //go:embed assets/tray.ico
 var trayIcon []byte
 
+//go:embed assets/tray_connected.ico
+var trayIconConnected []byte
+
+//go:embed assets/tray_error.ico
+var trayIconError []byte
+
+const (
+	trayIconStateIdle      = "idle"
+	trayIconStateConnected = "connected"
+	trayIconStateError     = "error"
+)
+
+func trayIconBytesForState(state string) []byte {
+	switch state {
+	case trayIconStateConnected:
+		return trayIconConnected
+	case trayIconStateError:
+		return trayIconError
+	default:
+		return trayIcon
+	}
+}
+
 type trayItems struct {
 	show      *systray.MenuItem
 	status    *systray.MenuItem
@@ -29,12 +52,13 @@ type trayItems struct {
 	quit      *systray.MenuItem
 }
 
-// trayViewState 是托盘菜单与提示文本的不可变渲染快照，用于差量更新（H3）。
+// trayViewState 是托盘菜单、状态图标与提示文本的不可变渲染快照，用于差量更新（H3）。
 type trayViewState struct {
 	statusTitle string
 	toggleTitle string
 	sysChecked  bool
 	tooltip     string
+	iconState   string
 }
 
 var (
@@ -57,21 +81,32 @@ var (
 	trayLastView  trayViewState
 	trayHasCached bool
 
+	trayCooldownMu       sync.Mutex
+	trayLastToggleAt     time.Time
+	trayLastSysProxyAt   time.Time
+	trayLastAutostartAt  time.Time
+
 	trayQuitMu            sync.Mutex
 	trayShutdownEnteredCh chan struct{}
 	trayShutdownDoneCh    chan struct{}
 
-	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活与菜单打开态（G1 / G3 / G4 / I2 / I3）。
-	trayQuitRuntimeFn      = func(ctx context.Context) { runtime.Quit(ctx) }
-	trayQuitSystrayFn      = func() { systray.Quit() }
-	trayQuitExitFn         = os.Exit
-	trayQuitTimeout        = 4 * time.Second
-	trayShutdownGrace      = 8 * time.Second
-	trayForceStopWait      = 1500 * time.Millisecond
-	probeNativeTrayPumpFn  = defaultProbeNativeTrayPump
-	trayMenuOpenFn         = defaultTrayMenuOpen
-	trayNativeProbeTimeout = 3 * time.Second
-	trayMenuOpenGrace      = 10 * time.Second
+	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活、自定义右键面板回退与状态图标切换。
+	trayQuitRuntimeFn        = func(ctx context.Context) { runtime.Quit(ctx) }
+	trayQuitSystrayFn        = func() { systray.Quit() }
+	trayQuitExitFn           = os.Exit
+	trayQuitTimeout          = 4 * time.Second
+	trayShutdownGrace        = 8 * time.Second
+	trayForceStopWait        = 1500 * time.Millisecond
+	probeNativeTrayPumpFn    = defaultProbeNativeTrayPump
+	trayMenuOpenFn           = defaultTrayMenuOpen
+	trayNativeProbeTimeout   = 3 * time.Second
+	trayMenuOpenGrace        = 10 * time.Second
+	traySetIconFn            = systray.SetIcon
+	traySetSecondaryTappedFn = systray.SetOnSecondaryTapped
+	startTrayPopupFn         = func(a *App) error { return trayPopup.Start(a) }
+	toggleTrayPopupFn        = func(a *App) bool { return trayPopup.Toggle(a) }
+	closeTrayPopupFn         = func() { trayPopup.Close() }
+	forceNativeTrayMenuFn    = forceNativeTrayMenuFlag
 )
 
 // startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
@@ -96,14 +131,15 @@ func (a *App) startTray() {
 }
 
 func (a *App) onTrayReady() {
-	systray.SetIcon(trayIcon)
+	traySetIconFn(trayIcon)
 	systray.SetTitle("vpsladder")
 	systray.SetTooltip("vpsladder · 未连接")
-	// 左键单击托盘图标直接异步唤起主窗口（绝不阻塞 wndProc），右键照常弹出菜单
+	// 左键单击托盘图标直接异步唤起主窗口（绝不阻塞 wndProc）
 	systray.SetOnTapped(func() {
 		a.trayShowWindowAsync()
 	})
 
+	// 原生菜单项始终注册：默认右键由自定义深色 Win32 面板接管，若面板创建失败或启用回退选项则自动切回原生菜单
 	tray.show = systray.AddMenuItem("显示窗口", "打开主界面")
 	tray.status = systray.AddMenuItem("未连接", "")
 	tray.status.Disable()
@@ -114,12 +150,15 @@ func (a *App) onTrayReady() {
 	systray.AddSeparator()
 	tray.quit = systray.AddMenuItem("退出", "退出并停止代理")
 
+	a.setupTraySecondaryAction()
+
 	trayCacheMu.Lock()
 	trayLastView = trayViewState{
 		statusTitle: "未连接",
 		toggleTitle: "启动代理",
 		sysChecked:  false,
 		tooltip:     "vpsladder · 未连接",
+		iconState:   trayIconStateIdle,
 	}
 	trayHasCached = true
 	trayCacheMu.Unlock()
@@ -128,6 +167,75 @@ func (a *App) onTrayReady() {
 	trayLoopHeartbeat.Store(time.Now().UnixNano())
 	go a.trayLoop()
 	go a.runTrayHeartbeatMonitor(context.Background(), 10*time.Second, 25*time.Second)
+}
+
+// setupTraySecondaryAction 绑定托盘右键自定义深色面板；若配置/参数要求原生菜单或窗口初始化失败，自动回退原生菜单。
+func (a *App) setupTraySecondaryAction() bool {
+	if forceNativeTrayMenuFn() || a.readSettings().NativeTrayMenu {
+		traySetSecondaryTappedFn(nil)
+		return false
+	}
+	if err := startTrayPopupFn(a); err != nil {
+		aiEvent("warn", "tray_popup_fallback_native", map[string]any{"error": err.Error()})
+		traySetSecondaryTappedFn(nil)
+		return false
+	}
+	traySetSecondaryTappedFn(func() {
+		a.trayTogglePopupAsync()
+	})
+	return true
+}
+
+func (a *App) trayTogglePopupAsync() {
+	if !toggleTrayPopupFn(a) {
+		aiEvent("warn", "tray_popup_runtime_fallback_native", nil)
+		traySetSecondaryTappedFn(nil)
+	}
+}
+
+func (a *App) snapshotTrayPopupView() trayPopupView {
+	st := a.ProxyStatusNow()
+	fallback := ""
+	if st == nil || (st.Profile == "" && st.LastProfile == "") {
+		fallback = a.resolvePreferredProfile()
+	}
+	return buildTrayPopupView(st, autostartEnabled(), fallback)
+}
+
+func (a *App) trayTriggerToggleProxy() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastToggleAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastToggleAt = now
+	trayCooldownMu.Unlock()
+	a.trayToggleProxyAsync()
+}
+
+func (a *App) trayTriggerToggleSysProxy() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastSysProxyAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastSysProxyAt = now
+	trayCooldownMu.Unlock()
+	a.trayToggleSysProxyAsync()
+}
+
+func (a *App) trayTriggerToggleAutostart() {
+	now := time.Now()
+	trayCooldownMu.Lock()
+	if !trayCooldownAllow(trayLastAutostartAt, now, trayActionCooldown) {
+		trayCooldownMu.Unlock()
+		return
+	}
+	trayLastAutostartAt = now
+	trayCooldownMu.Unlock()
+	a.trayToggleAutostartAsync()
 }
 
 const (
@@ -151,37 +259,17 @@ func requestTrayRefresh() {
 func (a *App) trayLoop() {
 	ticker := time.NewTicker(trayRefreshInterval)
 	defer ticker.Stop()
-	var (
-		lastToggle    time.Time
-		lastSysProxy  time.Time
-		lastAutostart time.Time
-	)
 	for {
 		trayLoopHeartbeat.Store(time.Now().UnixNano())
 		select {
 		case <-tray.show.ClickedCh:
 			a.trayShowWindowAsync()
 		case <-tray.toggle.ClickedCh:
-			now := time.Now()
-			if !trayCooldownAllow(lastToggle, now, trayActionCooldown) {
-				continue
-			}
-			lastToggle = now
-			a.trayToggleProxyAsync()
+			a.trayTriggerToggleProxy()
 		case <-tray.sysProxy.ClickedCh:
-			now := time.Now()
-			if !trayCooldownAllow(lastSysProxy, now, trayActionCooldown) {
-				continue
-			}
-			lastSysProxy = now
-			a.trayToggleSysProxyAsync()
+			a.trayTriggerToggleSysProxy()
 		case <-tray.autostart.ClickedCh:
-			now := time.Now()
-			if !trayCooldownAllow(lastAutostart, now, trayActionCooldown) {
-				continue
-			}
-			lastAutostart = now
-			a.trayToggleAutostartAsync()
+			a.trayTriggerToggleAutostart()
 		case <-tray.quit.ClickedCh:
 			a.trayQuitAsync()
 			return
@@ -390,7 +478,8 @@ func (a *App) trayQuitAsync() {
 		}()
 	}
 
-	// 3. 立即退出 systray 消息泵
+	// 3. 立即关闭自定义托盘弹出面板并退出 systray 消息泵
+	closeTrayPopupFn()
 	trayQuitSystrayFn()
 }
 
@@ -424,11 +513,18 @@ func (a *App) trayToggleSysProxy() {
 
 func buildTrayViewState(st *ProxyStatus) trayViewState {
 	if st == nil || !st.Running {
+		iconSt := trayIconStateIdle
+		tip := "vpsladder · 未连接"
+		if st != nil && st.Error != "" {
+			iconSt = trayIconStateError
+			tip = "vpsladder · 连接异常"
+		}
 		return trayViewState{
 			statusTitle: "未连接",
 			toggleTitle: "启动代理",
 			sysChecked:  false,
-			tooltip:     "vpsladder · 未连接",
+			tooltip:     tip,
+			iconState:   iconSt,
 		}
 	}
 	title := fmt.Sprintf("↓ %s/s  ↑ %s/s", humanBytes(st.Down), humanBytes(st.Up))
@@ -448,11 +544,12 @@ func buildTrayViewState(st *ProxyStatus) trayViewState {
 		toggleTitle: "停止代理",
 		sysChecked:  st.SysProxy,
 		tooltip:     fmt.Sprintf("vpsladder · %s\n%s · %s", title, label, modeLabel),
+		iconState:   trayIconStateConnected,
 	}
 }
 
-// trayRefresh 仅在菜单未展开且文案、勾选或提示发生实际变化时才调用 Win32 systray 更新接口，
-// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3 / G3）。
+// trayRefresh 仅在菜单未展开且文案、勾选、提示或状态图标发生实际变化时才调用 Win32 systray 更新接口，
+// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3 / G3），避免状态图标闪烁。
 func (a *App) trayRefresh() {
 	defer func() { _ = recover() }()
 	if tray.status == nil {
@@ -488,6 +585,16 @@ func (a *App) trayRefresh() {
 	if !had || prev.tooltip != next.tooltip {
 		systray.SetTooltip(next.tooltip)
 	}
+	if !had || prev.iconState != next.iconState {
+		traySetIconFn(trayIconBytesForState(next.iconState))
+	}
+	if trayPopup.isVisible() {
+		fallback := ""
+		if st == nil || (st.Profile == "" && st.LastProfile == "") {
+			fallback = a.resolvePreferredProfile()
+		}
+		trayPopup.RefreshView(buildTrayPopupView(st, autostartEnabled(), fallback))
+	}
 	logSlowOp("tray_refresh", start, time.Second, nil)
 }
 
@@ -509,9 +616,11 @@ func (a *App) trayToggleAutostart() {
 	if err := setAutostart(want); err != nil {
 		return
 	}
-	if want {
-		tray.autostart.Check()
-	} else {
-		tray.autostart.Uncheck()
+	if tray.autostart != nil {
+		if want {
+			tray.autostart.Check()
+		} else {
+			tray.autostart.Uncheck()
+		}
 	}
 }

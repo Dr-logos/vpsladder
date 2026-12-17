@@ -528,27 +528,36 @@
     const a = api();
     if (!a || !a.SetTunMode || busy) return;
     const want = el.tunMode.checked;
-    if (want && window.vpsladderModal) {
-      let elevated = false;
-      try { if (a.IsAdmin) elevated = await a.IsAdmin(); } catch (e) {}
-      if (elevated) {
-        const ok = await window.vpsladderModal({
-          title: '确认开启 TUN 模式',
-          html: '<p>TUN 模式会创建虚拟网卡接管全机 TCP/UDP 流量，可能短暂影响正在运行的 VPN 或远程连接（已默认排除常见私网与 Radmin 网段）。</p><p class="dim">开启后将自动执行最多 2 轮（约 12 秒）双路连通性自检，若直连或代理异常将自动关闭回滚并恢复原有系统代理，避免断网。</p>',
-          buttons: [
-            { label: '取消', value: false, ghost: true },
-            { label: '开启 TUN', value: true, primary: true },
-          ],
-        });
-        if (!ok) {
-          el.tunMode.checked = false;
-          return;
-        }
-      }
-    }
     busy = true;
     el.tunMode.disabled = true;
     try {
+      if (want && window.vpsladderModal) {
+        let noticeCount = 0;
+        try {
+          if (a.TunNoticeCount) noticeCount = await a.TunNoticeCount();
+        } catch (e) { noticeCount = 0; }
+        const needNotice = latencyUI
+          ? latencyUI.shouldShowTunRiskNotice(true, noticeCount)
+          : ((Number(noticeCount) || 0) < 3);
+        if (needNotice) {
+          const step = Math.min(Math.max(0, Math.floor(Number(noticeCount) || 0)) + 1, 3);
+          const ok = await window.vpsladderModal({
+            title: `确认开启 TUN 模式（第 ${step}/3 次提示）`,
+            html: '<p>TUN 模式会创建虚拟网卡接管全机 TCP/UDP 流量，可能短暂影响正在运行的 VPN 或远程连接（已默认排除常见私网与 Radmin 网段）。</p><p class="dim">开启后将自动执行最多 2 轮（约 12 秒）双路连通性自检，若直连或代理异常将自动关闭回滚并恢复原有系统代理，避免断网。此风险提示仅在前 3 次开启时显示。</p>',
+            buttons: [
+              { label: '取消', value: false, ghost: true },
+              { label: '开启 TUN', value: true, primary: true },
+            ],
+          });
+          if (!ok) {
+            el.tunMode.checked = false;
+            return;
+          }
+          try {
+            if (a.ConfirmTunNotice) await a.ConfirmTunNotice();
+          } catch (e) { /* 计数写入失败不阻断本次开启 */ }
+        }
+      }
       render(await a.SetTunMode(want));
     } catch (e) {
       const msg = String(e && e.message ? e.message : e);

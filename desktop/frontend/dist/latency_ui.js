@@ -191,7 +191,30 @@
     return prev.node !== next.node;
   }
 
+  const MAX_TUN_RISK_NOTICE_COUNT = 3;
+
+  /**
+   * 规范化 TUN 风险确认计数至 [0, 3]。
+   */
+  function normalizeTunNoticeCount(count) {
+    if (typeof count !== 'number' || !Number.isFinite(count)) return 0;
+    const n = Math.floor(count);
+    if (n < 0) return 0;
+    if (n > MAX_TUN_RISK_NOTICE_COUNT) return MAX_TUN_RISK_NOTICE_COUNT;
+    return n;
+  }
+
+  /**
+   * 判断本次勾选 TUN 是否需要弹出风险确认：仅在开启（want===true）且已确认次数 < 3 时弹出。
+   * UAC 管理员提示与 TUN 自检回滚弹窗不受此计数限制。
+   */
+  function shouldShowTunRiskNotice(want, count) {
+    if (!want) return false;
+    return normalizeTunNoticeCount(count) < MAX_TUN_RISK_NOTICE_COUNT;
+  }
+
   return {
+    MAX_TUN_RISK_NOTICE_COUNT,
     latencyTier,
     protocolShortLabel,
     buildDelaySegments,
@@ -200,5 +223,7 @@
     markProfileLatencyStale,
     createSelfCheckGate,
     shouldTriggerProtocolRefresh,
+    normalizeTunNoticeCount,
+    shouldShowTunRiskNotice,
   };
 });

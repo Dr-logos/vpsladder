@@ -1328,7 +1328,7 @@
             <input id="csDays" type="number" min="0" step="1" value="0" />
           </label>
         </div>
-        <p class="hint">新建分享会写入远端 VPS 并在「受控分享管理」列表中展示（不会出现在左侧「我的节点」）。重载服务端配置期间在线连接会重连 1–2 秒。</p>
+        <p class="hint">新建分享会写入远端 VPS 并在「受控分享管理」列表中展示（不会出现在左侧「节点列表」）。重载服务端配置期间在线连接会重连 1–2 秒。</p>
       </div>`;
 
     const ok = await showModal({
@@ -1402,7 +1402,7 @@
     await showModal({
       title: `分享已创建 · ${s.label}（端口 ${s.port}）`,
       html: `
-        <p class="hint" style="margin-top:0">已保存在远端 VPS 上（不会出现在左侧「我的节点」列表）；关闭本窗口后可在「受控分享管理」中随时查看用量、复制链接、暂停或删除。</p>
+        <p class="hint" style="margin-top:0">已保存在远端 VPS 上（不会出现在左侧「节点列表」）；关闭本窗口后可在「受控分享管理」中随时查看用量、复制链接、暂停或删除。</p>
         <div class="share-section">
           <div class="share-label"><b>本软件专用链接</b><small>发给 vpsladder 用户（含独立凭据与证书固定）</small></div>
           <div class="link-item">
@@ -2096,7 +2096,7 @@
       if (window.vpsladderProxyRefresh) window.vpsladderProxyRefresh();
       showModal({
         title: '导入完成',
-        html: `<p>节点「<b>${esc(res.profile.connection.name)}</b>」已保存到我的节点，点击左侧节点即可直接启动代理。</p>`,
+        html: `<p>节点「<b>${esc(res.profile.connection.name)}</b>」已保存到节点列表，点击左侧节点即可直接启动代理。</p>`,
         buttons: [{ label: '知道了', primary: true, value: null }],
       });
     }
