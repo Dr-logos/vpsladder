@@ -20,29 +20,6 @@ import (
 //go:embed assets/tray.ico
 var trayIcon []byte
 
-//go:embed assets/tray_connected.ico
-var trayIconConnected []byte
-
-//go:embed assets/tray_error.ico
-var trayIconError []byte
-
-const (
-	trayIconStateIdle      = "idle"
-	trayIconStateConnected = "connected"
-	trayIconStateError     = "error"
-)
-
-func trayIconBytesForState(state string) []byte {
-	switch state {
-	case trayIconStateConnected:
-		return trayIconConnected
-	case trayIconStateError:
-		return trayIconError
-	default:
-		return trayIcon
-	}
-}
-
 type trayItems struct {
 	show      *systray.MenuItem
 	status    *systray.MenuItem
@@ -52,13 +29,12 @@ type trayItems struct {
 	quit      *systray.MenuItem
 }
 
-// trayViewState 是托盘菜单、状态图标与提示文本的不可变渲染快照，用于差量更新（H3）。
+// trayViewState 是托盘菜单与提示文本的不可变渲染快照，用于差量更新（H3）。
 type trayViewState struct {
 	statusTitle string
 	toggleTitle string
 	sysChecked  bool
 	tooltip     string
-	iconState   string
 }
 
 var (
@@ -90,7 +66,7 @@ var (
 	trayShutdownEnteredCh chan struct{}
 	trayShutdownDoneCh    chan struct{}
 
-	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活、自定义右键面板回退与状态图标切换。
+	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活与自定义右键面板回退。
 	trayQuitRuntimeFn        = func(ctx context.Context) { runtime.Quit(ctx) }
 	trayQuitSystrayFn        = func() { systray.Quit() }
 	trayQuitExitFn           = os.Exit
@@ -101,7 +77,6 @@ var (
 	trayMenuOpenFn           = defaultTrayMenuOpen
 	trayNativeProbeTimeout   = 3 * time.Second
 	trayMenuOpenGrace        = 10 * time.Second
-	traySetIconFn            = systray.SetIcon
 	traySetSecondaryTappedFn = systray.SetOnSecondaryTapped
 	startTrayPopupFn         = func(a *App) error { return trayPopup.Start(a) }
 	toggleTrayPopupFn        = func(a *App) bool { return trayPopup.Toggle(a) }
@@ -131,7 +106,7 @@ func (a *App) startTray() {
 }
 
 func (a *App) onTrayReady() {
-	traySetIconFn(trayIcon)
+	systray.SetIcon(trayIcon)
 	systray.SetTitle("vpsladder")
 	systray.SetTooltip("vpsladder · 未连接")
 	// 左键单击托盘图标直接异步唤起主窗口（绝不阻塞 wndProc）
@@ -158,7 +133,6 @@ func (a *App) onTrayReady() {
 		toggleTitle: "启动代理",
 		sysChecked:  false,
 		tooltip:     "vpsladder · 未连接",
-		iconState:   trayIconStateIdle,
 	}
 	trayHasCached = true
 	trayCacheMu.Unlock()
@@ -513,10 +487,8 @@ func (a *App) trayToggleSysProxy() {
 
 func buildTrayViewState(st *ProxyStatus) trayViewState {
 	if st == nil || !st.Running {
-		iconSt := trayIconStateIdle
 		tip := "vpsladder · 未连接"
 		if st != nil && st.Error != "" {
-			iconSt = trayIconStateError
 			tip = "vpsladder · 连接异常"
 		}
 		return trayViewState{
@@ -524,7 +496,6 @@ func buildTrayViewState(st *ProxyStatus) trayViewState {
 			toggleTitle: "启动代理",
 			sysChecked:  false,
 			tooltip:     tip,
-			iconState:   iconSt,
 		}
 	}
 	title := fmt.Sprintf("↓ %s/s  ↑ %s/s", humanBytes(st.Down), humanBytes(st.Up))
@@ -544,12 +515,11 @@ func buildTrayViewState(st *ProxyStatus) trayViewState {
 		toggleTitle: "停止代理",
 		sysChecked:  st.SysProxy,
 		tooltip:     fmt.Sprintf("vpsladder · %s\n%s · %s", title, label, modeLabel),
-		iconState:   trayIconStateConnected,
 	}
 }
 
-// trayRefresh 仅在菜单未展开且文案、勾选、提示或状态图标发生实际变化时才调用 Win32 systray 更新接口，
-// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3 / G3），避免状态图标闪烁。
+// trayRefresh 仅在菜单未展开且文案、勾选或提示发生实际变化时才调用 Win32 systray 更新接口，
+// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3 / G3）。
 func (a *App) trayRefresh() {
 	defer func() { _ = recover() }()
 	if tray.status == nil {
@@ -584,9 +554,6 @@ func (a *App) trayRefresh() {
 	}
 	if !had || prev.tooltip != next.tooltip {
 		systray.SetTooltip(next.tooltip)
-	}
-	if !had || prev.iconState != next.iconState {
-		traySetIconFn(trayIconBytesForState(next.iconState))
 	}
 	if trayPopup.isVisible() {
 		fallback := ""

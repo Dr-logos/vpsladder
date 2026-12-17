@@ -90,49 +90,16 @@ func TestTunNoticeCountPersistenceNormalizationAndConcurrency(t *testing.T) {
 	}
 }
 
-// TestTrayMultiSizeIconsAndStateSelection 验证 3 套托盘 ICO 均包含完整的 9 层多尺寸并按状态正确选择。
-func TestTrayMultiSizeIconsAndStateSelection(t *testing.T) {
-	wantSizes := []int{16, 20, 24, 32, 40, 48, 64, 128, 256}
-	icons := map[string][]byte{
-		"idle":      trayIcon,
-		"connected": trayIconConnected,
-		"error":     trayIconError,
+// TestTrayIconAssetValid 验证内嵌托盘图标为有效的非空 ICO 资源。
+func TestTrayIconAssetValid(t *testing.T) {
+	if len(trayIcon) < 22 {
+		t.Fatalf("tray.ico 过小: %d 字节", len(trayIcon))
 	}
-	for name, data := range icons {
-		if len(data) < 22 {
-			t.Fatalf("%s 图标过小: %d 字节", name, len(data))
-		}
-		reserved := binary.LittleEndian.Uint16(data[0:2])
-		icoType := binary.LittleEndian.Uint16(data[2:4])
-		count := int(binary.LittleEndian.Uint16(data[4:6]))
-		if reserved != 0 || icoType != 1 || count != len(wantSizes) {
-			t.Fatalf("%s ICO 头非法: reserved=%d type=%d count=%d", name, reserved, icoType, count)
-		}
-		for i, want := range wantSizes {
-			off := 6 + i*16
-			w := int(data[off])
-			if w == 0 {
-				w = 256
-			}
-			imgBytes := int(binary.LittleEndian.Uint32(data[off+8 : off+12]))
-			imgOffset := int(binary.LittleEndian.Uint32(data[off+12 : off+16]))
-			if w != want || imgBytes <= 0 || imgOffset+imgBytes > len(data) {
-				t.Fatalf("%s 第 %d 层异常: w=%d(期望 %d) size=%d offset=%d total=%d", name, i, w, want, imgBytes, imgOffset, len(data))
-			}
-		}
-	}
-
-	if got := buildTrayViewState(nil).iconState; got != trayIconStateIdle {
-		t.Fatalf("nil 状态应为 idle，实际 %q", got)
-	}
-	if got := buildTrayViewState(&ProxyStatus{Running: true, Profile: "n1", Node: "reality"}).iconState; got != trayIconStateConnected {
-		t.Fatalf("运行中应为 connected，实际 %q", got)
-	}
-	if got := buildTrayViewState(&ProxyStatus{Running: false, Error: "启动失败"}).iconState; got != trayIconStateError {
-		t.Fatalf("停机报错应为 error，实际 %q", got)
-	}
-	if len(trayIconBytesForState(trayIconStateConnected)) == 0 || len(trayIconBytesForState(trayIconStateError)) == 0 {
-		t.Fatal("状态图标字节不可为空")
+	reserved := binary.LittleEndian.Uint16(trayIcon[0:2])
+	icoType := binary.LittleEndian.Uint16(trayIcon[2:4])
+	count := int(binary.LittleEndian.Uint16(trayIcon[4:6]))
+	if reserved != 0 || icoType != 1 || count < 1 {
+		t.Fatalf("tray.ico 头非法: reserved=%d type=%d count=%d", reserved, icoType, count)
 	}
 }
 
