@@ -202,6 +202,10 @@ func (a *App) runTrayHeartbeatMonitor(checkInterval, stallThreshold time.Duratio
 		if trayQuitting.Load() {
 			return
 		}
+		// O2：托盘右键菜单模态展开期间跳过原生 WM_NULL 探活，避免模态消息循环导致误报。
+		if trayMenuOpenFn() {
+			continue
+		}
 		if err := probeNativeTrayPumpFn(trayNativeProbeTimeout); err != nil {
 			if trayQuitting.Load() {
 				return

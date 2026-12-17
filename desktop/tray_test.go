@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -206,11 +207,13 @@ func TestTrayHeartbeatMonitorDetectsNativePumpUnresponsive(t *testing.T) {
 
 	origHB := trayLoopHeartbeat.Load()
 	origProbe := probeNativeTrayPumpFn
+	origMenuOpen := trayMenuOpenFn
 	origTimeout := trayNativeProbeTimeout
 	t.Cleanup(func() {
 		trayQuitting.Store(true)
 		trayLoopHeartbeat.Store(origHB)
 		probeNativeTrayPumpFn = origProbe
+		trayMenuOpenFn = origMenuOpen
 		trayNativeProbeTimeout = origTimeout
 	})
 
@@ -218,6 +221,7 @@ func TestTrayHeartbeatMonitorDetectsNativePumpUnresponsive(t *testing.T) {
 	lastDumpTime = time.Time{}
 	diagDumpMu.Unlock()
 	trayQuitting.Store(false)
+	trayMenuOpenFn = func() bool { return false }
 	// 心跳保持完全新鲜，验证不依赖 trayLoop 停滞也能捕获原生消息泵卡死
 	trayLoopHeartbeat.Store(time.Now().UnixNano())
 	trayNativeProbeTimeout = 50 * time.Millisecond
@@ -275,4 +279,68 @@ func TestTrayRefreshSkipsWhenMenuOpen(t *testing.T) {
 	if cached {
 		t.Fatal("G3 托盘弹出菜单展开期间 trayRefresh 应跳过刷新，不应写入 trayLastView 缓存")
 	}
+}
+
+// TestTrayHeartbeatMonitorSkipsNativeProbeWhenMenuOpen 行为级回归 O2：
+// 托盘弹出菜单处于模态展开态时，心跳监控应跳过原生 WM_NULL 探活（避免误报）；
+// 菜单关闭后若原生消息泵仍无响应，则应立即检出并写出 tray_native_pump_unresponsive 栈转储。
+func TestTrayHeartbeatMonitorSkipsNativeProbeWhenMenuOpen(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origHB := trayLoopHeartbeat.Load()
+	origProbe := probeNativeTrayPumpFn
+	origMenuOpen := trayMenuOpenFn
+	origTimeout := trayNativeProbeTimeout
+	t.Cleanup(func() {
+		trayQuitting.Store(true)
+		trayLoopHeartbeat.Store(origHB)
+		probeNativeTrayPumpFn = origProbe
+		trayMenuOpenFn = origMenuOpen
+		trayNativeProbeTimeout = origTimeout
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+	trayLoopHeartbeat.Store(time.Now().UnixNano())
+	trayNativeProbeTimeout = 50 * time.Millisecond
+
+	var menuOpen atomic.Bool
+	menuOpen.Store(true)
+	var probeCalls atomic.Int32
+	trayMenuOpenFn = func() bool { return menuOpen.Load() }
+	probeNativeTrayPumpFn = func(_ time.Duration) error {
+		probeCalls.Add(1)
+		return errors.New("模拟原生消息泵无响应")
+	}
+
+	app := NewApp()
+	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 10*time.Second)
+
+	// 1. 菜单展开期间连续经历多个监控周期：绝不调用原生探活，绝不产生误报栈转储
+	time.Sleep(80 * time.Millisecond)
+	if got := probeCalls.Load(); got != 0 {
+		trayQuitting.Store(true)
+		t.Fatalf("O2 菜单展开期间应跳过原生消息泵探活，实际调用 %d 次", got)
+	}
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	if _, err := os.Stat(dumpPath); err == nil {
+		trayQuitting.Store(true)
+		t.Fatal("O2 菜单展开期间不应误写 hang-stack.txt")
+	}
+
+	// 2. 菜单关闭后：应立即恢复原生探活并检出卡死
+	menuOpen.Store(false)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_native_pump_unresponsive") {
+			trayQuitting.Store(true)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	trayQuitting.Store(true)
+	t.Fatal("O2 菜单关闭后未恢复原生探活并写出 tray_native_pump_unresponsive 栈转储")
 }

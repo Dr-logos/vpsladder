@@ -557,3 +557,69 @@ func TestR1SetTunModeTrueClearsStaleRestoreFlagWhenNotOwned(t *testing.T) {
 		t.Fatalf("原有系统代理不归本程序，全程不应调用 SetSystemProxy，实际 %v", setSysCalls)
 	}
 }
+
+// TestO1PlainStartSystemProxyRestoreFailureSurfacesVisibleWarning 行为级回归 O1：
+// 普通模式启动成功时若挂起的系统代理自动恢复失败（如注册表写入异常），
+// 不应错误回滚已启动的内核，但必须将清晰告警写入 proxyErr 与 autoNotice 返回给界面，且保留标记供下次重试。
+func TestO1PlainStartSystemProxyRestoreFailureSurfacesVisibleWarning(t *testing.T) {
+	resetProxyTestState(t)
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	if err := app.writeSettings(settings{
+		CloseAction:             closeToTray,
+		RouteMode:               core.RouteModeRule,
+		TunMode:                 false,
+		RestoreSysProxyOnTunOff: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	running := false
+	curProf := ""
+	proxySnapshotFn = func(_ *App) *ProxyStatus {
+		proxyMu.Lock()
+		errText := proxyErr
+		notice := autoNotice
+		noticeSeq := autoNoticeSeq
+		proxyMu.Unlock()
+		return &ProxyStatus{
+			Running:       running,
+			Profile:       curProf,
+			Node:          "reality",
+			TunMode:       false,
+			SysProxy:      false,
+			Error:         errText,
+			AutoNotice:    notice,
+			AutoNoticeSeq: noticeSeq,
+		}
+	}
+	proxySetSysFn = func(_ *App, enable bool) error {
+		if enable {
+			return errors.New("模拟注册表访问被拒绝")
+		}
+		return nil
+	}
+	proxyStartCoreFn = func(_ *App, name string, _ bool) (*ProxyStatus, bool, string, error) {
+		running = true
+		curProf = name
+		return &ProxyStatus{Running: true, Profile: name, Node: "reality", TunMode: false}, false, core.RouteModeRule, nil
+	}
+
+	st, err := app.StartProxy("alpha")
+	if err != nil {
+		t.Fatalf("普通模式核心已启动，不应返回阻断错误，实际 err=%v", err)
+	}
+	if st == nil || !st.Running || st.SysProxy {
+		t.Fatalf("期望代理已运行且系统代理仍关闭，实际 %+v", st)
+	}
+	if !strings.Contains(st.Error, "原系统代理自动恢复失败") || !strings.Contains(st.Error, "模拟注册表访问被拒绝") {
+		t.Fatalf("O1 st.Error 应向界面暴露恢复失败详情，实际 %q", st.Error)
+	}
+	if !strings.Contains(st.AutoNotice, "原系统代理自动恢复失败") || st.AutoNoticeSeq == 0 {
+		t.Fatalf("O1 st.AutoNotice 应同时触发可见提示条，实际 notice=%q seq=%d", st.AutoNotice, st.AutoNoticeSeq)
+	}
+	if !app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("O1 恢复失败后必须保留 RestoreSysProxyOnTunOff=true 供后续重试")
+	}
+}

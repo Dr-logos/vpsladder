@@ -259,8 +259,17 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 		a.saveLastProfile(actualProf)
 	}
 	cur := proxySnapshotFn(a)
-	// R1：非 TUN 普通模式启动成功后，若存在未消费的系统代理对称恢复标记（如停机态关闭 TUN 或上次重启失败），在此统一补齐
-	if _, restored, _ := a.consumePendingSysProxyRestoreIfPlainRunning(cur); restored {
+	// R1 / O1：非 TUN 普通模式启动成功后，若存在未消费的系统代理对称恢复标记（如停机态关闭 TUN 或上次重启失败），在此统一补齐；
+	// 若恢复系统代理失败，不阻断已运行的代理内核，但把可见警告写入 proxyErr 与 autoNotice 明确告知用户手动开启「系统代理」。
+	if _, restored, restoreErr := a.consumePendingSysProxyRestoreIfPlainRunning(cur); restored {
+		cur = proxySnapshotFn(a)
+	} else if restoreErr != nil {
+		msg := fmt.Sprintf("代理已启动，但原系统代理自动恢复失败，请手动打开「系统代理」：%v", restoreErr)
+		proxyMu.Lock()
+		proxyErr = msg
+		autoNotice = msg
+		autoNoticeSeq++
+		proxyMu.Unlock()
 		cur = proxySnapshotFn(a)
 	}
 	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "protocol": actualProto, "tun": false, "routeMode": routeMode})
