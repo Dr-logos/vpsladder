@@ -3,6 +3,7 @@
 package core
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -65,13 +66,15 @@ func CoreProcessAlive(pid int) bool { return isSingBoxProcess(pid) }
 
 // attachKillOnCloseJob 将临时测速子进程绑定到带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Windows Job Object（R2）：
 // 即使主程序被任务管理器强杀或崩溃，操作系统内核关闭句柄时也会自动终止临时 sing-box.exe，杜绝孤儿进程残留。
-func attachKillOnCloseJob(pid int) func() {
+// 若运行在受限嵌套 Job 环境中导致绑定失败，返回非 nil error 供上层记录脱敏告警日志并优雅回退至显式 Kill + 启动清理。
+func attachKillOnCloseJob(pid int) (func(), error) {
+	noop := func() {}
 	if pid <= 0 {
-		return func() {}
+		return noop, fmt.Errorf("无效进程 PID：%d", pid)
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return func() {}
+		return noop, fmt.Errorf("CreateJobObject 失败：%w", err)
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -82,19 +85,19 @@ func attachKillOnCloseJob(pid int) func() {
 		uint32(unsafe.Sizeof(info)),
 	); err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}
+		return noop, fmt.Errorf("SetInformationJobObject 失败：%w", err)
 	}
 	hProc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}
+		return noop, fmt.Errorf("OpenProcess 失败：%w", err)
 	}
 	defer windows.CloseHandle(hProc)
 	if err := windows.AssignProcessToJobObject(job, hProc); err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}
+		return noop, fmt.Errorf("AssignProcessToJobObject 失败：%w", err)
 	}
 	return func() {
 		_ = windows.CloseHandle(job)
-	}
+	}, nil
 }

@@ -21,8 +21,9 @@ import (
 
 // ---- 本地代理运行时状态 ----
 var (
-	proxyOpMu    sync.Mutex // 串行化启停/切换/模式重启等长生命周期操作，防并发竞态（UX-09）
-	proxyMu      sync.Mutex
+	proxyOpMu     sync.Mutex // 串行化启停/切换/模式重启等长生命周期操作，防并发竞态（UX-09）；锁序：proxyOpMu -> protoSelectMu -> proxyMu -> settingsMu
+	protoSelectMu sync.Mutex // R5：串行化 clash_api Select 与协议状态/偏好落盘，杜绝手动切换与自动回退竞态
+	proxyMu       sync.Mutex
 	coreMgr      *core.Manager
 	apiCli       *clash.Client
 	proxyProfile string
@@ -78,6 +79,9 @@ var (
 	proxySnapshotFn = func(a *App) *ProxyStatus {
 		return a.ProxyStatusNow()
 	}
+	proxyCoreRunningLocked = func() bool {
+		return coreMgr != nil && coreMgr.Running()
+	}
 	isAdminFn = isAdmin
 
 	// P2 启动后单次协议探活与自动回退钩子（测试可替换）
@@ -96,18 +100,55 @@ var (
 	}
 )
 
-// tunFallbackError 表示 TUN 自检失败后，watchdog 已将同一节点成功以普通模式重新拉起（F1）。
+// tunFallbackError 表示 TUN 自检失败后，watchdog 已将同一节点成功以普通模式重新拉起（F1 / R1）。
 type tunFallbackError struct {
-	profile string
-	cause   error
+	profile            string
+	cause              error
+	hadPendingRestore  bool
+	sysProxyRestored   bool
+	sysProxyRestoreErr error
 }
 
-func (e *tunFallbackError) Error() string { return e.cause.Error() }
+func (e *tunFallbackError) Error() string {
+	if e.sysProxyRestored {
+		return fmt.Sprintf("%v（已自动恢复原系统代理）", e.cause)
+	}
+	if e.sysProxyRestoreErr != nil {
+		return fmt.Sprintf("%v（原系统代理自动恢复失败，请手动重新打开「系统代理」：%v）", e.cause, e.sysProxyRestoreErr)
+	}
+	return e.cause.Error()
+}
 func (e *tunFallbackError) Unwrap() error { return e.cause }
 
 func isTunFallbackError(err error) bool {
 	var target *tunFallbackError
 	return errors.As(err, &target)
+}
+
+func tunFallbackSysProxyRestored(err error) bool {
+	var target *tunFallbackError
+	return errors.As(err, &target) && target.sysProxyRestored
+}
+
+// consumePendingSysProxyRestoreIfPlainRunning 集中处理所有 TUN 退出/回退后的本程序系统代理对称恢复（R1）：
+// 仅在代理已确认以非 TUN 普通模式运行时执行恢复，并仅在恢复成功后清除持久化标记；
+// 若代理尚未启动或重启失败，保留标记待下次普通模式成功启动时自动补齐，绝不将系统代理指向未监听端口。
+func (a *App) consumePendingSysProxyRestoreIfPlainRunning(st *ProxyStatus) (hadPending, restored bool, err error) {
+	if st == nil || !st.Running || st.TunMode {
+		return false, false, nil
+	}
+	if !a.readSettings().RestoreSysProxyOnTunOff {
+		return false, false, nil
+	}
+	if setErr := proxySetSysFn(a, true); setErr != nil {
+		aiEvent("warn", "sys_proxy_restore_after_tun_failed", map[string]any{"profile": st.Profile, "error": setErr.Error()})
+		return true, false, setErr
+	}
+	_ = a.updateSettings(func(s *settings) {
+		s.RestoreSysProxyOnTunOff = false
+	})
+	aiEvent("info", "sys_proxy_restored_after_tun", map[string]any{"profile": st.Profile})
+	return true, true, nil
 }
 
 // ProxyStatus 是给前端的运行状态快照。
@@ -174,12 +215,28 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 				_, _, _, _ = proxyStartCoreFn(a, name, false)
 			},
 		); err != nil {
-			// F1 / R6：检查回退重启后实际是否已在普通模式下正常运行，若是则保存真实节点并同样启动单次协议探活守护
+			// F1 / R1 / R6：检查回退重启后实际是否已在普通模式下正常运行，统一消费系统代理恢复标记并启动单次协议探活守护
 			cur := proxySnapshotFn(a)
 			if cur != nil && cur.Running && cur.Profile != "" {
 				a.saveLastProfile(cur.Profile)
+				hadPending, restored, restoreErr := a.consumePendingSysProxyRestoreIfPlainRunning(cur)
 				a.launchPostStartProtocolGuard()
-				return cur, &tunFallbackError{profile: cur.Profile, cause: err}
+				fbErr := &tunFallbackError{
+					profile:            cur.Profile,
+					cause:              err,
+					hadPendingRestore:  hadPending,
+					sysProxyRestored:   restored,
+					sysProxyRestoreErr: restoreErr,
+				}
+				if hadPending {
+					proxyMu.Lock()
+					proxyErr = fbErr.Error()
+					proxyMu.Unlock()
+				}
+				if restored || hadPending {
+					cur = proxySnapshotFn(a)
+				}
+				return cur, fbErr
 			}
 			return cur, err
 		}
@@ -201,9 +258,14 @@ func (a *App) startProxyLockedOp(name string) (*ProxyStatus, error) {
 	if actualProf != "" {
 		a.saveLastProfile(actualProf)
 	}
+	cur := proxySnapshotFn(a)
+	// R1：非 TUN 普通模式启动成功后，若存在未消费的系统代理对称恢复标记（如停机态关闭 TUN 或上次重启失败），在此统一补齐
+	if _, restored, _ := a.consumePendingSysProxyRestoreIfPlainRunning(cur); restored {
+		cur = proxySnapshotFn(a)
+	}
 	aiEvent("info", "proxy_started", map[string]any{"profile": actualProf, "protocol": actualProto, "tun": false, "routeMode": routeMode})
 	a.launchPostStartProtocolGuard()
-	return proxySnapshotFn(a), nil
+	return cur, nil
 }
 
 // launchPostStartProtocolGuard 在代理稳定启动后异步执行一次轻量协议探活：
@@ -274,13 +336,16 @@ func (a *App) runPostStartProtocolGuard(ctx context.Context, cli *clash.Client, 
 		return
 	}
 
-	// R5：探测备用协议最多耗时 5.5s，切换前必须再次核对代次号，彻底消除用户探测期间手动切换的竞态
-	if !isSameSession() {
-		return
-	}
-
+	// R5：探测备用协议最多耗时 5.5s；切换阶段与 SwitchProxyNode 共用 protoSelectMu 串行化，
+	// 杜绝校验后、HTTP Select 在途或写偏好期间与用户手动切换发生竞态导致内核与状态失步。
 	if fbErr == nil && fbMS > 0 {
-		if selErr := postStartSelectFn(cli, "proxy", other); selErr == nil {
+		protoSelectMu.Lock()
+		if !isSameSession() {
+			protoSelectMu.Unlock()
+			return
+		}
+		selErr := postStartSelectFn(cli, "proxy", other)
+		if selErr == nil {
 			notice := fmt.Sprintf("%s 探测超时，已自动切换至 %s（%dms）", protoDisplayName(initNode), protoDisplayName(other), fbMS)
 			committed := false
 			proxyMu.Lock()
@@ -292,10 +357,13 @@ func (a *App) runPostStartProtocolGuard(ctx context.Context, cli *clash.Client, 
 				committed = true
 			}
 			proxyMu.Unlock()
+			if committed {
+				_ = a.saveProfileProtocol(prof, other)
+			}
+			protoSelectMu.Unlock()
 			if !committed {
 				return
 			}
-			_ = a.saveProfileProtocol(prof, other)
 			aiEvent("warn", "proxy_proto_autofallback", map[string]any{
 				"profile": prof,
 				"from":    initNode,
@@ -304,6 +372,7 @@ func (a *App) runPostStartProtocolGuard(ctx context.Context, cli *clash.Client, 
 			})
 			return
 		}
+		protoSelectMu.Unlock()
 	}
 
 	notice := fmt.Sprintf("当前协议 %s 探测超时，建议切换为 %s 或检查网络", protoDisplayName(initNode), protoDisplayName(other))
@@ -358,7 +427,7 @@ func (a *App) SwitchProxyProfile(name string) (*ProxyStatus, error) {
 	}
 	// F1：新节点已以非 TUN 正常运行（仅 TUN 自检回退），直接按新节点生效并提示用户，不再强行回滚旧节点
 	if isTunFallbackError(err) {
-		if wasSys {
+		if wasSys && !tunFallbackSysProxyRestored(err) {
 			_ = proxySetSysFn(a, true)
 		}
 		return proxySnapshotFn(a), fmt.Errorf("已切换到 %s（%v）", name, err)
@@ -368,7 +437,7 @@ func (a *App) SwitchProxyProfile(name string) (*ProxyStatus, error) {
 	if prevProf != "" {
 		prevSt, rbErr := a.startProxyLockedOp(prevProf)
 		if rbErr == nil || isTunFallbackError(rbErr) {
-			if wasSys && prevSt != nil && !prevSt.TunMode {
+			if wasSys && prevSt != nil && !prevSt.TunMode && !tunFallbackSysProxyRestored(rbErr) {
 				_ = proxySetSysFn(a, true)
 			}
 			return proxySnapshotFn(a), fmt.Errorf("切换到 %s 失败（已自动回滚至 %s）：%w", name, prevProf, err)
@@ -410,7 +479,7 @@ func (a *App) restartActiveProfileAfterMutation(name string) error {
 		return nil
 	}
 	if isTunFallbackError(err) {
-		if wasSys {
+		if wasSys && !tunFallbackSysProxyRestored(err) {
 			_ = proxySetSysFn(a, true)
 		}
 		warn := fmt.Errorf("远端已更新，本地代理已切回普通模式（%v）", err)
@@ -553,7 +622,7 @@ func (a *App) StopProxy() (*ProxyStatus, error) {
 	start := time.Now()
 	proxyOpMu.Lock()
 	defer proxyOpMu.Unlock()
-	st, err := a.stopProxyLockedOp()
+	st, err := proxyStopCoreFn(a)
 	logSlowOp("stop_proxy", start, 5*time.Second, nil)
 	return st, err
 }
@@ -785,18 +854,21 @@ func runConnLoop(ctx context.Context, cli *clash.Client) {
 }
 
 // SwitchProxyNode 运行中经 clash_api 无缝热切换出站协议（hy2 / reality），并持久化为当前节点偏好。
+// R5：与自动回退守卫共用 protoSelectMu 串行化，确保内核 selector、currentNode 与落盘偏好始终一致。
 func (a *App) SwitchProxyNode(node string) (*ProxyStatus, error) {
+	if !validProtocol(node) {
+		return nil, fmt.Errorf("未知节点 %q", node)
+	}
+	protoSelectMu.Lock()
 	proxyMu.Lock()
 	cli := apiCli
 	prof := proxyProfile
 	nodes := append([]string(nil), activeNodes...)
-	running := coreMgr != nil && coreMgr.Running()
+	running := proxyCoreRunningLocked()
 	proxyMu.Unlock()
 	if !running || cli == nil {
+		protoSelectMu.Unlock()
 		return nil, fmt.Errorf("代理未启动")
-	}
-	if !validProtocol(node) {
-		return nil, fmt.Errorf("未知节点 %q", node)
 	}
 	if len(nodes) > 0 {
 		supported := false
@@ -807,22 +879,31 @@ func (a *App) SwitchProxyNode(node string) (*ProxyStatus, error) {
 			}
 		}
 		if !supported {
+			protoSelectMu.Unlock()
 			return nil, fmt.Errorf("当前节点未启用 %s 协议", protoDisplayName(node))
 		}
 	}
 	if err := postStartSelectFn(cli, "proxy", node); err != nil {
+		protoSelectMu.Unlock()
 		aiEvent("error", "proxy_node_switch_failed", map[string]any{"profile": prof, "protocol": node, "error": err.Error()})
 		return nil, err
 	}
+	committed := false
 	proxyMu.Lock()
-	currentNode = node
-	protoSwitchGen++
-	autoNotice = ""
+	if apiCli == cli && proxyProfile == prof {
+		currentNode = node
+		protoSwitchGen++
+		autoNotice = ""
+		committed = true
+	}
 	proxyMu.Unlock()
-	if prof != "" {
+	if committed && prof != "" {
 		_ = a.saveProfileProtocol(prof, node)
 	}
-	aiEvent("info", "proxy_node_switched", map[string]any{"profile": prof, "protocol": node})
+	protoSelectMu.Unlock()
+	if committed {
+		aiEvent("info", "proxy_node_switched", map[string]any{"profile": prof, "protocol": node})
+	}
 	return a.ProxyStatusNow(), nil
 }
 
@@ -1036,7 +1117,9 @@ func (a *App) setRouteMode(mode string) (*ProxyStatus, error) {
 	if err != nil {
 		if wasSys {
 			if isTunFallbackError(err) {
-				_ = proxySetSysFn(a, true)
+				if !tunFallbackSysProxyRestored(err) {
+					_ = proxySetSysFn(a, true)
+				}
 			} else {
 				_ = proxySetSysFn(a, false)
 			}
@@ -1076,16 +1159,14 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 	}
 
 	hadOwnSysProxy := false
-	shouldRestoreOnOff := false
 	if enable {
 		// 记录开启 TUN 前系统代理是否由本程序接管并持久化到设置（R1），
-		// 无论是失败回滚还是后续正常关闭 TUN，都能对称恢复本程序系统代理，且绝不触碰其他代理软件。
+		// 显式覆写避免历史异常残留的 true 影响后续关闭 TUN 行为；
+		// 无论失败回滚、正常运行关闭、停机态关闭后重连还是直接 StartProxy 回退，均在普通模式运行后对称恢复。
 		hadOwnSysProxy = proxySysOnFn(a)
 		if err := a.updateSettings(func(s *settings) {
 			s.TunMode = true
-			if hadOwnSysProxy {
-				s.RestoreSysProxyOnTunOff = true
-			}
+			s.RestoreSysProxyOnTunOff = hadOwnSysProxy
 		}); err != nil {
 			return nil, err
 		}
@@ -1093,10 +1174,11 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 			_ = proxySetSysFn(a, false)
 		}
 	} else {
+		// R1：关闭 TUN 时仅关闭 TunMode，不提前清除 RestoreSysProxyOnTunOff；
+		// 由 startProxyLockedOp 在确认普通模式成功运行且系统代理恢复成功后再清零（未运行或重启失败时保留标记，
+		// 既避免把系统代理指向未监听的 2080 端口，也确保下次普通模式启动时自动补齐恢复）。
 		if err := a.updateSettings(func(s *settings) {
-			shouldRestoreOnOff = s.RestoreSysProxyOnTunOff
 			s.TunMode = false
-			s.RestoreSysProxyOnTunOff = false
 		}); err != nil {
 			return nil, err
 		}
@@ -1119,43 +1201,19 @@ func (a *App) setTunMode(enable bool) (*ProxyStatus, error) {
 	}
 	st, err := a.StartProxy(prof)
 	if err != nil && enable {
-		// 问题 B / R1 对称恢复：TUN 自检失败回滚到普通模式后，清除挂起标记并按原状态对称恢复系统代理
-		shouldRestore := hadOwnSysProxy
-		_ = a.updateSettings(func(s *settings) {
-			if s.RestoreSysProxyOnTunOff {
-				shouldRestore = true
-			}
-			s.RestoreSysProxyOnTunOff = false
-		})
-		if shouldRestore && st != nil && st.Running && !st.TunMode {
-			if setErr := proxySetSysFn(a, true); setErr == nil {
-				st = proxySnapshotFn(a)
-				msg := fmt.Sprintf("%v（已自动恢复原系统代理）", err)
-				proxyMu.Lock()
-				proxyErr = msg
-				proxyMu.Unlock()
-				return st, fmt.Errorf("%s", msg)
-			} else {
-				msg := fmt.Sprintf("%v（原系统代理自动恢复失败，请手动重新打开「系统代理」：%v）", err, setErr)
+		// R1：系统代理对称恢复已在 startProxyLockedOp 集中处理；若无待恢复标记且已回到普通模式，明确告知未改动原系统代理
+		var fbErr *tunFallbackError
+		if errors.As(err, &fbErr) {
+			if !fbErr.hadPendingRestore && st != nil && st.Running && !st.TunMode {
+				msg := fmt.Sprintf("%v（原有系统代理设置未被改动）", fbErr.cause)
 				proxyMu.Lock()
 				proxyErr = msg
 				proxyMu.Unlock()
 				return st, fmt.Errorf("%s", msg)
 			}
-		}
-		if !shouldRestore && st != nil && st.Running && !st.TunMode {
-			msg := fmt.Sprintf("%v（原有系统代理设置未被改动）", err)
-			proxyMu.Lock()
-			proxyErr = msg
-			proxyMu.Unlock()
-			return st, fmt.Errorf("%s", msg)
+			return st, fbErr
 		}
 		return st, err
-	}
-	// R1：用户正常关闭 TUN 回到普通模式时，若开启 TUN 前系统代理由本程序接管，自动对称恢复系统代理
-	if err == nil && !enable && shouldRestoreOnOff && st != nil && st.Running && !st.TunMode {
-		_ = proxySetSysFn(a, true)
-		st = proxySnapshotFn(a)
 	}
 	return st, err
 }
@@ -1178,9 +1236,7 @@ func (a *App) RelaunchAsAdmin(enableTun bool) error {
 			prevTun = s.TunMode
 			prevRestore = s.RestoreSysProxyOnTunOff
 			s.TunMode = true
-			if wasSys {
-				s.RestoreSysProxyOnTunOff = true
-			}
+			s.RestoreSysProxyOnTunOff = wasSys
 		}); err != nil {
 			return err
 		}

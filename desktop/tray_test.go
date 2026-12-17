@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"fyne.io/systray"
 )
 
 // TestTrayThreadSafetyAndAsyncGuards 验证 H1/H2/H3 关键结构守卫：
@@ -192,4 +195,84 @@ func TestTrayHeartbeatMonitorDetectsStall(t *testing.T) {
 	}
 	trayQuitting.Store(true)
 	t.Fatal("G4 心跳停滞后未自动写出 tray_loop_heartbeat_stalled 栈转储")
+}
+
+// TestTrayHeartbeatMonitorDetectsNativePumpUnresponsive 行为级回归 G4-残：
+// 模拟 trayLoop 心跳持续新鲜（3s ticker 正常运转），但 Win32 原生 systray 消息泵无响应（经典 H1 形态），
+// 独立看门狗必须捕获并自动写出 tray_native_pump_unresponsive 栈转储。
+func TestTrayHeartbeatMonitorDetectsNativePumpUnresponsive(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+
+	origHB := trayLoopHeartbeat.Load()
+	origProbe := probeNativeTrayPumpFn
+	origTimeout := trayNativeProbeTimeout
+	t.Cleanup(func() {
+		trayQuitting.Store(true)
+		trayLoopHeartbeat.Store(origHB)
+		probeNativeTrayPumpFn = origProbe
+		trayNativeProbeTimeout = origTimeout
+	})
+
+	diagDumpMu.Lock()
+	lastDumpTime = time.Time{}
+	diagDumpMu.Unlock()
+	trayQuitting.Store(false)
+	// 心跳保持完全新鲜，验证不依赖 trayLoop 停滞也能捕获原生消息泵卡死
+	trayLoopHeartbeat.Store(time.Now().UnixNano())
+	trayNativeProbeTimeout = 50 * time.Millisecond
+	probeNativeTrayPumpFn = func(_ time.Duration) error {
+		return errors.New("模拟 SystrayClass 对 WM_NULL 超时无响应")
+	}
+
+	app := NewApp()
+	go app.runTrayHeartbeatMonitor(15*time.Millisecond, 10*time.Second)
+
+	dumpPath := filepath.Join(home, "logs", "hang-stack.txt")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(dumpPath); err == nil && strings.Contains(string(body), "tray_native_pump_unresponsive") {
+			trayQuitting.Store(true)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	trayQuitting.Store(true)
+	t.Fatal("G4-残 原生托盘消息泵无响应时未自动写出 tray_native_pump_unresponsive 栈转储")
+}
+
+// TestTrayRefreshSkipsWhenMenuOpen 验证 G3 菜单展开态保护：
+// 当 GetGUIThreadInfo 检测到托盘弹出菜单打开时，trayRefresh 直接跳过本轮跨线程更新，不改动缓存快照。
+func TestTrayRefreshSkipsWhenMenuOpen(t *testing.T) {
+	origMenuOpen := trayMenuOpenFn
+	origTray := tray
+	trayCacheMu.Lock()
+	origHas := trayHasCached
+	origView := trayLastView
+	trayCacheMu.Unlock()
+	t.Cleanup(func() {
+		trayMenuOpenFn = origMenuOpen
+		tray = origTray
+		trayCacheMu.Lock()
+		trayHasCached = origHas
+		trayLastView = origView
+		trayCacheMu.Unlock()
+	})
+
+	tray.status = &systray.MenuItem{}
+	trayMenuOpenFn = func() bool { return true }
+	trayCacheMu.Lock()
+	trayHasCached = false
+	trayLastView = trayViewState{}
+	trayCacheMu.Unlock()
+
+	app := NewApp()
+	app.trayRefresh()
+
+	trayCacheMu.Lock()
+	cached := trayHasCached
+	trayCacheMu.Unlock()
+	if cached {
+		t.Fatal("G3 托盘弹出菜单展开期间 trayRefresh 应跳过刷新，不应写入 trayLastView 缓存")
+	}
 }

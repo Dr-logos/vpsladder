@@ -274,3 +274,286 @@ func TestSetTunModeNormalDisableRestoresOwnSystemProxy(t *testing.T) {
 		})
 	}
 }
+
+// TestR1StoppedDisableTunPreservesFlagAndRestoresOnNextPlainStart 行为级回归 R1-残(1)：
+// 运行中开 TUN（记录 RestoreSysProxyOnTunOff=true 并释放系统代理）-> 停止代理 -> 在停机态关闭 TUN：
+// 1) 停机态关闭 TUN 时绝不把 WinINET 指向未监听的 2080 端口，且保留 RestoreSysProxyOnTunOff=true；
+// 2) 后续以普通模式成功 StartProxy 时自动恢复本程序系统代理并清零标记。
+func TestR1StoppedDisableTunPreservesFlagAndRestoresOnNextPlainStart(t *testing.T) {
+	resetProxyTestState(t)
+	origAdmin := isAdminFn
+	t.Cleanup(func() { isAdminFn = origAdmin })
+	isAdminFn = func() bool { return true }
+
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+
+	running := true
+	curProf := "alpha"
+	curTun := false
+	sysOn := true
+	var setSysCalls []bool
+
+	proxySnapshotFn = func(_ *App) *ProxyStatus {
+		return &ProxyStatus{Running: running, Profile: curProf, Node: "reality", TunMode: curTun, SysProxy: sysOn}
+	}
+	proxySysOnFn = func(_ *App) bool { return sysOn }
+	proxySetSysFn = func(_ *App, enable bool) error {
+		sysOn = enable
+		setSysCalls = append(setSysCalls, enable)
+		return nil
+	}
+	proxyStopCoreFn = func(_ *App) (*ProxyStatus, error) {
+		running = false
+		curProf = ""
+		curTun = false
+		return &ProxyStatus{Running: false}, nil
+	}
+	proxyStartCoreFn = func(_ *App, name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+		running = true
+		curProf = name
+		curTun = allowTun && app.readSettings().TunMode
+		return &ProxyStatus{Running: true, Profile: name, Node: "reality", TunMode: curTun}, curTun, core.RouteModeRule, nil
+	}
+	tunHealthCheck = func(_ string) error { return nil }
+
+	// 1. 运行中开启 TUN -> 释放系统代理并持久化标记
+	if st, err := app.setTunMode(true); err != nil || !st.TunMode {
+		t.Fatalf("setTunMode(true) 失败: st=%+v err=%v", st, err)
+	}
+	if !app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("开启 TUN 后应持久化 RestoreSysProxyOnTunOff=true")
+	}
+
+	// 2. 停止代理
+	if _, err := app.StopProxy(); err != nil {
+		t.Fatalf("StopProxy: %v", err)
+	}
+
+	// 3. 在未运行态关闭 TUN -> 不应开启系统代理（避免指向死端口），且标记必须保留
+	if st, err := app.setTunMode(false); err != nil || st.Running || st.TunMode {
+		t.Fatalf("停机态 setTunMode(false) 异常: st=%+v err=%v", st, err)
+	}
+	if len(setSysCalls) != 1 || setSysCalls[0] != false {
+		t.Fatalf("停机态关闭 TUN 不应提前开启系统代理，calls=%v", setSysCalls)
+	}
+	if !app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("停机态关闭 TUN 后应保留 RestoreSysProxyOnTunOff=true，待下次普通模式启动补齐")
+	}
+
+	// 4. 后续以普通模式启动代理 -> 自动恢复本程序系统代理并清零标记
+	stPlain, err := app.StartProxy("alpha")
+	if err != nil || !stPlain.Running || stPlain.TunMode || !stPlain.SysProxy {
+		t.Fatalf("普通模式 StartProxy 后应自动恢复系统代理: st=%+v err=%v", stPlain, err)
+	}
+	if len(setSysCalls) != 2 || setSysCalls[0] != false || setSysCalls[1] != true {
+		t.Fatalf("SetSystemProxy 调用序列 = %v，期望 [false true]", setSysCalls)
+	}
+	if app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("系统代理恢复成功后应清零 RestoreSysProxyOnTunOff")
+	}
+}
+
+// TestR1DirectStartProxyTunFallbackRestoresSystemProxy 行为级回归 R1-残(2)：
+// 重启或停机后设置中已持久化 TunMode=true 且 RestoreSysProxyOnTunOff=true，
+// 用户直接点击 StartProxy（不经过 setTunMode）触发 TUN 自检失败回退到普通模式时，
+// 同样必须自动恢复系统代理、更新错误提示并清零标记。
+func TestR1DirectStartProxyTunFallbackRestoresSystemProxy(t *testing.T) {
+	resetProxyTestState(t)
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	if err := app.writeSettings(settings{
+		CloseAction:             closeToTray,
+		RouteMode:               core.RouteModeRule,
+		TunMode:                 true,
+		RestoreSysProxyOnTunOff: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	running := false
+	curProf := ""
+	curTun := false
+	sysOn := false
+	var setSysCalls []bool
+
+	proxySnapshotFn = func(_ *App) *ProxyStatus {
+		return &ProxyStatus{Running: running, Profile: curProf, Node: "reality", TunMode: curTun, SysProxy: sysOn}
+	}
+	proxySysOnFn = func(_ *App) bool { return sysOn }
+	proxySetSysFn = func(_ *App, enable bool) error {
+		sysOn = enable
+		setSysCalls = append(setSysCalls, enable)
+		return nil
+	}
+	proxyStopCoreFn = func(_ *App) (*ProxyStatus, error) {
+		running = false
+		curProf = ""
+		curTun = false
+		return &ProxyStatus{Running: false}, nil
+	}
+	proxyStartCoreFn = func(_ *App, name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+		running = true
+		curProf = name
+		curTun = allowTun && app.readSettings().TunMode
+		return &ProxyStatus{Running: true, Profile: name, Node: "reality", TunMode: curTun}, curTun, core.RouteModeRule, nil
+	}
+	tunHealthCheck = func(_ string) error {
+		return errors.New("模拟直启 TUN 自检超时")
+	}
+
+	st, err := app.StartProxy("alpha")
+	if err == nil || !strings.Contains(err.Error(), "已自动恢复原系统代理") {
+		t.Fatalf("直启 StartProxy TUN 回退应返回已恢复系统代理提示，实际 err=%v", err)
+	}
+	if st == nil || !st.Running || st.TunMode || !st.SysProxy {
+		t.Fatalf("直启回退后应处于普通模式且系统代理已恢复: st=%+v", st)
+	}
+	if len(setSysCalls) != 1 || setSysCalls[0] != true {
+		t.Fatalf("SetSystemProxy 调用序列 = %v，期望 [true]", setSysCalls)
+	}
+	if app.readSettings().RestoreSysProxyOnTunOff || app.readSettings().TunMode {
+		t.Fatalf("回退并恢复后 TunMode 与 RestoreSysProxyOnTunOff 均应清零: %+v", app.readSettings())
+	}
+}
+
+// TestR1SetTunModeDisableStartFailurePreservesFlagUntilRetrySucceeds 行为级回归 R1-残(3)：
+// 关闭 TUN 重启普通模式失败时，不得提前清零 RestoreSysProxyOnTunOff 也不得把系统代理指向死端口；
+// 待后续普通模式启动成功时自动补齐恢复并清零标记。
+func TestR1SetTunModeDisableStartFailurePreservesFlagUntilRetrySucceeds(t *testing.T) {
+	resetProxyTestState(t)
+	origAdmin := isAdminFn
+	t.Cleanup(func() { isAdminFn = origAdmin })
+	isAdminFn = func() bool { return true }
+
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	if err := app.writeSettings(settings{
+		CloseAction:             closeToTray,
+		RouteMode:               core.RouteModeRule,
+		TunMode:                 true,
+		RestoreSysProxyOnTunOff: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	running := true
+	curProf := "alpha"
+	curTun := true
+	sysOn := false
+	failNextStart := true
+	var setSysCalls []bool
+
+	proxySnapshotFn = func(_ *App) *ProxyStatus {
+		return &ProxyStatus{Running: running, Profile: curProf, Node: "reality", TunMode: curTun, SysProxy: sysOn}
+	}
+	proxySysOnFn = func(_ *App) bool { return sysOn }
+	proxySetSysFn = func(_ *App, enable bool) error {
+		sysOn = enable
+		setSysCalls = append(setSysCalls, enable)
+		return nil
+	}
+	proxyStopCoreFn = func(_ *App) (*ProxyStatus, error) {
+		running = false
+		curProf = ""
+		curTun = false
+		return &ProxyStatus{Running: false}, nil
+	}
+	proxyStartCoreFn = func(_ *App, name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+		if failNextStart {
+			failNextStart = false
+			return nil, false, core.RouteModeRule, errors.New("模拟普通模式启动短暂失败")
+		}
+		running = true
+		curProf = name
+		curTun = allowTun && app.readSettings().TunMode
+		return &ProxyStatus{Running: true, Profile: name, Node: "reality", TunMode: curTun}, curTun, core.RouteModeRule, nil
+	}
+
+	if _, err := app.setTunMode(false); err == nil {
+		t.Fatal("预期首次关闭 TUN 重启普通模式失败")
+	}
+	if len(setSysCalls) != 0 {
+		t.Fatalf("启动失败时不应盲目打开系统代理: calls=%v", setSysCalls)
+	}
+	if !app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("关闭 TUN 重启失败时必须保留 RestoreSysProxyOnTunOff=true")
+	}
+
+	// 重试普通模式启动成功 -> 自动补齐系统代理恢复并清零标记
+	st, err := app.StartProxy("alpha")
+	if err != nil || !st.Running || st.TunMode || !st.SysProxy {
+		t.Fatalf("重试 StartProxy 成功后应恢复系统代理: st=%+v err=%v", st, err)
+	}
+	if len(setSysCalls) != 1 || setSysCalls[0] != true {
+		t.Fatalf("SetSystemProxy 调用序列 = %v，期望 [true]", setSysCalls)
+	}
+	if app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("重试恢复成功后应清零 RestoreSysProxyOnTunOff")
+	}
+}
+
+// TestR1SetTunModeTrueClearsStaleRestoreFlagWhenNotOwned 行为级回归 R1-残(4)：
+// 若历史异常在 settings.json 遗留了 RestoreSysProxyOnTunOff=true，但开启 TUN 前本程序并未接管系统代理，
+// setTunMode(true) 必须显式将其覆写为 false，避免后续关闭 TUN 时误改系统代理。
+func TestR1SetTunModeTrueClearsStaleRestoreFlagWhenNotOwned(t *testing.T) {
+	resetProxyTestState(t)
+	origAdmin := isAdminFn
+	t.Cleanup(func() { isAdminFn = origAdmin })
+	isAdminFn = func() bool { return true }
+
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	if err := app.writeSettings(settings{
+		CloseAction:             closeToTray,
+		RouteMode:               core.RouteModeRule,
+		TunMode:                 false,
+		RestoreSysProxyOnTunOff: true, // 历史异常残留
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	running := true
+	curProf := "alpha"
+	curTun := false
+	var setSysCalls []bool
+
+	proxySnapshotFn = func(_ *App) *ProxyStatus {
+		return &ProxyStatus{Running: running, Profile: curProf, Node: "reality", TunMode: curTun}
+	}
+	proxySysOnFn = func(_ *App) bool { return false } // 未接管或归其他代理软件
+	proxySetSysFn = func(_ *App, enable bool) error {
+		setSysCalls = append(setSysCalls, enable)
+		return nil
+	}
+	proxyStopCoreFn = func(_ *App) (*ProxyStatus, error) {
+		running = false
+		curProf = ""
+		curTun = false
+		return &ProxyStatus{Running: false}, nil
+	}
+	proxyStartCoreFn = func(_ *App, name string, allowTun bool) (*ProxyStatus, bool, string, error) {
+		running = true
+		curProf = name
+		curTun = allowTun && app.readSettings().TunMode
+		return &ProxyStatus{Running: true, Profile: name, Node: "reality", TunMode: curTun}, curTun, core.RouteModeRule, nil
+	}
+	tunHealthCheck = func(_ string) error { return nil }
+
+	if st, err := app.setTunMode(true); err != nil || !st.TunMode {
+		t.Fatalf("setTunMode(true) 失败: st=%+v err=%v", st, err)
+	}
+	if app.readSettings().RestoreSysProxyOnTunOff {
+		t.Fatal("hadOwnSysProxy=false 时 setTunMode(true) 必须清除残留的 RestoreSysProxyOnTunOff=true")
+	}
+	if st, err := app.setTunMode(false); err != nil || st.TunMode {
+		t.Fatalf("setTunMode(false) 失败: st=%+v err=%v", st, err)
+	}
+	if len(setSysCalls) != 0 {
+		t.Fatalf("原有系统代理不归本程序，全程不应调用 SetSystemProxy，实际 %v", setSysCalls)
+	}
+}

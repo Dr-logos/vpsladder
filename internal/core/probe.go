@@ -21,6 +21,9 @@ import (
 var (
 	activeProbeMu  sync.Mutex
 	activeProbeCmd *exec.Cmd
+
+	// ProbeWarningHook 可选脱敏告警回调（例如 Windows Job Object 分配失败时记录事件日志，不含凭据，R2）。
+	ProbeWarningHook func(kind string, err error)
 )
 
 // StopActiveProbe 在应用退出时立即终止正在运行中的临时测速内核进程（R2）。
@@ -284,7 +287,10 @@ func RunEphemeralProbe(ctx context.Context, exe, workRoot string, profs []model.
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动临时测速内核失败：%w", err)
 	}
-	releaseJob := attachKillOnCloseJob(cmd.Process.Pid)
+	releaseJob, jobErr := attachKillOnCloseJob(cmd.Process.Pid)
+	if jobErr != nil && ProbeWarningHook != nil {
+		ProbeWarningHook("probe_job_attach_failed", jobErr)
+	}
 	activeProbeMu.Lock()
 	activeProbeCmd = cmd
 	activeProbeMu.Unlock()

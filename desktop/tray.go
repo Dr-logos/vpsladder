@@ -14,6 +14,7 @@ import (
 
 	"fyne.io/systray"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"golang.org/x/sys/windows"
 )
 
 //go:embed assets/tray.ico
@@ -46,7 +47,9 @@ var (
 	trayRefreshBusy   atomic.Bool
 	trayQuitting      atomic.Bool
 
-	trayLoopHeartbeat atomic.Int64 // UnixNano，独立心跳看门狗检测托盘事件循环失活（G4）
+	trayLoopHeartbeat atomic.Int64  // UnixNano，独立心跳看门狗检测托盘事件循环失活（G4）
+	trayOSThreadID    atomic.Uint32 // 锁定后的 Win32 托盘消息泵 OS 线程 ID（G3 / G4）
+	trayNativeReady   atomic.Bool   // systray onTrayReady 已就绪标志
 
 	trayRefreshCh = make(chan struct{}, 1)
 
@@ -54,12 +57,15 @@ var (
 	trayLastView  trayViewState
 	trayHasCached bool
 
-	// 以下钩子仅用于单元测试模拟主线程阻塞退出与超时兜底（G1）。
-	trayQuitRuntimeFn = func(ctx context.Context) { runtime.Quit(ctx) }
-	trayQuitSystrayFn = func() { systray.Quit() }
-	trayQuitExitFn    = os.Exit
-	trayQuitTimeout   = 4 * time.Second
-	trayForceStopWait = 1500 * time.Millisecond
+	// 以下钩子仅用于单元测试模拟主线程阻塞退出、原生消息泵失活与菜单打开态（G1 / G3 / G4）。
+	trayQuitRuntimeFn      = func(ctx context.Context) { runtime.Quit(ctx) }
+	trayQuitSystrayFn      = func() { systray.Quit() }
+	trayQuitExitFn         = os.Exit
+	trayQuitTimeout        = 4 * time.Second
+	trayForceStopWait      = 1500 * time.Millisecond
+	probeNativeTrayPumpFn  = defaultProbeNativeTrayPump
+	trayMenuOpenFn         = defaultTrayMenuOpen
+	trayNativeProbeTimeout = 3 * time.Second
 )
 
 // startTray 在锁定 OS 线程的独立 goroutine 里运行 Win32 托盘消息泵（H1）：
@@ -69,6 +75,11 @@ func (a *App) startTray() {
 	go func() {
 		goruntime.LockOSThread()
 		defer goruntime.UnlockOSThread()
+		trayOSThreadID.Store(windows.GetCurrentThreadId())
+		defer func() {
+			trayNativeReady.Store(false)
+			trayOSThreadID.Store(0)
+		}()
 		defer func() {
 			if r := recover(); r != nil {
 				aiEvent("error", "tray_panic", map[string]any{"panic": fmt.Sprint(r)})
@@ -107,6 +118,7 @@ func (a *App) onTrayReady() {
 	trayHasCached = true
 	trayCacheMu.Unlock()
 
+	trayNativeReady.Store(true)
 	trayLoopHeartbeat.Store(time.Now().UnixNano())
 	go a.trayLoop()
 	go a.runTrayHeartbeatMonitor(10*time.Second, 25*time.Second)
@@ -175,7 +187,8 @@ func (a *App) trayLoop() {
 	}
 }
 
-// runTrayHeartbeatMonitor 独立监测 trayLoop 心跳（G4）：即使未点击菜单，若托盘循环停滞超阈值则自动留栈。
+// runTrayHeartbeatMonitor 独立监测 trayLoop 心跳与 Win32 原生 systray 消息泵活性（G4）：
+// 即使未点击菜单，若 Go 分发循环停滞或 Win32 托盘窗口（SystrayClass）对 WM_NULL 无响应，均自动留栈诊断。
 func (a *App) runTrayHeartbeatMonitor(checkInterval, stallThreshold time.Duration) {
 	t := time.NewTicker(checkInterval)
 	defer t.Stop()
@@ -183,12 +196,18 @@ func (a *App) runTrayHeartbeatMonitor(checkInterval, stallThreshold time.Duratio
 		if trayQuitting.Load() {
 			return
 		}
-		last := trayLoopHeartbeat.Load()
-		if last == 0 {
-			continue
-		}
-		if time.Since(time.Unix(0, last)) > stallThreshold {
+		if last := trayLoopHeartbeat.Load(); last != 0 && time.Since(time.Unix(0, last)) > stallThreshold {
 			writeHangStackDump("tray_loop_heartbeat_stalled")
+		}
+		if trayQuitting.Load() {
+			return
+		}
+		if err := probeNativeTrayPumpFn(trayNativeProbeTimeout); err != nil {
+			if trayQuitting.Load() {
+				return
+			}
+			aiEvent("warn", "tray_native_pump_unresponsive", map[string]any{"error": err.Error()})
+			writeHangStackDump("tray_native_pump_unresponsive")
 		}
 	}
 }
@@ -351,11 +370,14 @@ func buildTrayViewState(st *ProxyStatus) trayViewState {
 	}
 }
 
-// trayRefresh 仅在菜单文案、勾选或提示发生实际变化时才调用 Win32 systray 更新接口，
-// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3）。
+// trayRefresh 仅在菜单未展开且文案、勾选或提示发生实际变化时才调用 Win32 systray 更新接口，
+// 显著降低跨线程更新菜单句柄的频率与竞争风险（H3 / G3）。
 func (a *App) trayRefresh() {
 	defer func() { _ = recover() }()
 	if tray.status == nil {
+		return
+	}
+	if trayMenuOpenFn() {
 		return
 	}
 	start := time.Now()

@@ -190,6 +190,92 @@ func TestPostStartProtocolGuardAbortsIfUserSwitchedDuringFallbackProbe(t *testin
 	}
 }
 
+// TestPostStartProtocolGuardSerializedWithManualSwitchDuringSelect 行为级回归 R5-残：
+// 模拟自动回退正在执行 postStartSelectFn(cli, "proxy", "reality") 期间，用户并发调用 SwitchProxyNode("hy2")；
+// 借助 protoSelectMu 串行化后，内核 selector、内存 currentNode 与持久化 settings.Protocols 必须三方完全一致，绝无状态失步。
+func TestPostStartProtocolGuardSerializedWithManualSwitchDuringSelect(t *testing.T) {
+	resetProxyTestState(t)
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	seedTestProfiles(t, app)
+
+	cli := clash.NewWithSecret(19090, "dummy-secret-test")
+	proxyMu.Lock()
+	apiCli = cli
+	proxyProfile = "alpha"
+	currentNode = "hy2"
+	activeNodes = []string{"hy2", "reality"}
+	gen := protoSwitchGen
+	proxyMu.Unlock()
+	proxyCoreRunningLocked = func() bool { return true }
+
+	postStartGuardWait = 0
+	var (
+		kernelMu     sync.Mutex
+		kernelNode   = "hy2"
+		selectOrder  []string
+		inSelect     = make(chan struct{})
+		releaseFirst = make(chan struct{})
+		firstOnce    sync.Once
+	)
+
+	postStartDelayFn = func(_ context.Context, _ *clash.Client, node string) (int, error) {
+		if node == "hy2" {
+			return 0, errors.New("UDP 超时")
+		}
+		return 260, nil
+	}
+	postStartSelectFn = func(_ *clash.Client, _ string, node string) error {
+		firstOnce.Do(func() {
+			close(inSelect)
+			<-releaseFirst
+		})
+		kernelMu.Lock()
+		kernelNode = node
+		selectOrder = append(selectOrder, node)
+		kernelMu.Unlock()
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		app.runPostStartProtocolGuard(context.Background(), cli, "alpha", "hy2", gen, []string{"hy2", "reality"})
+	}()
+
+	// 等待自动回退进入 postStartSelectFn 在途窗口，此时并发触发用户手动 SwitchProxyNode("hy2")
+	<-inSelect
+	manualDone := make(chan error, 1)
+	go func() {
+		_, err := app.SwitchProxyNode("hy2")
+		manualDone <- err
+	}()
+
+	// 放行在途的首次 Select，验证 protoSelectMu 严格串行化两者的 Select 与落盘
+	close(releaseFirst)
+	wg.Wait()
+	if err := <-manualDone; err != nil {
+		t.Fatalf("并发 SwitchProxyNode(hy2) 失败: %v", err)
+	}
+
+	kernelMu.Lock()
+	gotKernel := kernelNode
+	gotOrder := append([]string(nil), selectOrder...)
+	kernelMu.Unlock()
+
+	st := app.ProxyStatusNow()
+	saved := app.readSettings().Protocols["alpha"]
+	if gotKernel != "hy2" || st.Node != "hy2" || saved != "hy2" {
+		t.Fatalf("R5-残 并发 Select 后状态失步: kernel=%q currentNode=%q saved=%q order=%v",
+			gotKernel, st.Node, saved, gotOrder)
+	}
+	if len(gotOrder) != 2 || gotOrder[0] != "reality" || gotOrder[1] != "hy2" {
+		t.Fatalf("期望自动回退与手动切换严格串行 [reality hy2]，实际 %v", gotOrder)
+	}
+}
+
 // TestUpdateSettingsConcurrentNoLostWrites 行为级回归 R7：
 // 并发更新 RouteMode / LastProfile / CloseAction / Protocols，验证 settingsMu 串行化后零字段丢失。
 func TestUpdateSettingsConcurrentNoLostWrites(t *testing.T) {

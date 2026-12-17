@@ -34,6 +34,15 @@ var (
 	latencyRunner     = defaultLatencyRunner
 )
 
+func init() {
+	core.ProbeWarningHook = func(kind string, err error) {
+		if err == nil {
+			return
+		}
+		aiEvent("warn", kind, map[string]any{"error": err.Error()})
+	}
+}
+
 func defaultLatencyTunState() (running bool, tunOn bool, activeProf string) {
 	proxyMu.Lock()
 	defer proxyMu.Unlock()

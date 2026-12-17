@@ -60,6 +60,7 @@ func resetProxyTestState(t *testing.T) {
 	origSysOn := proxySysOnFn
 	origSetSys := proxySetSysFn
 	origSnap := proxySnapshotFn
+	origCoreRunning := proxyCoreRunningLocked
 	origTunCheck := tunHealthCheck
 	origTunState := latencyTunStateFn
 	origLatRunner := latencyRunner
@@ -101,6 +102,7 @@ func resetProxyTestState(t *testing.T) {
 		proxySysOnFn = origSysOn
 		proxySetSysFn = origSetSys
 		proxySnapshotFn = origSnap
+		proxyCoreRunningLocked = origCoreRunning
 		tunHealthCheck = origTunCheck
 		latencyTunStateFn = origTunState
 		latencyRunner = origLatRunner
