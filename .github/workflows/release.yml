@@ -58,11 +58,13 @@ jobs:
             sh -n "$f"
           done
 
-      - name: Frontend JavaScript syntax check
+      - name: Frontend JavaScript syntax & logic check
         shell: pwsh
         run: |
+          node --check desktop/frontend/dist/latency_ui.js
           node --check desktop/frontend/dist/app.js
           node --check desktop/frontend/dist/proxy.js
+          node --test desktop/frontend/latency_ui.test.mjs
 
       - name: Ensure testing package is not linked into production binaries
         shell: pwsh
