@@ -12,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestTunNoticeCountPersistenceNormalizationAndConcurrency 验证 TUN 前三次风险确认计数：
@@ -196,7 +199,7 @@ func TestTrayPopupLayoutHitTestKeyboardAndToggleDebounce(t *testing.T) {
 	}
 
 	// 单节点 + 单协议 + 停机态：索引 1(切换节点)、2(切换协议)、3(系统代理) 均禁用
-	stoppedView := buildTrayPopupView(&ProxyStatus{Running: false, LastProfile: "demo"}, true, "demo", []string{"demo"}, []string{"reality"}, "reality")
+	stoppedView := buildTrayPopupView(&ProxyStatus{Running: false, LastProfile: "demo"}, true, "demo", []string{"demo"}, []string{"reality"}, "reality", false)
 	layout100 := computeTrayPopupLayout(1.0, stoppedView)
 	layout150 := computeTrayPopupLayout(1.5, stoppedView)
 	if layout150.Width <= layout100.Width || layout150.Height <= layout100.Height {
@@ -313,6 +316,68 @@ func TestTrayToggleTunRespectsNoticeCountAndAdmin(t *testing.T) {
 	}
 }
 
+// TestTrayToggleTunPendingPreservesSettingAndRequestsElevation 回归 R1 [P2]：
+// 之前已保存 settings.TunMode=true（即使前三次提醒已满），后续以普通权限启动进入 TunPending=true 时：
+// 1) 托盘面板明确展示琥珀色「待提权」而非「已关」；
+// 2) 点击托盘 TUN 行会唤起主窗口并派发 tray:request-tun-on 引导提权，绝不把持久化 TunMode 静默清成 false。
+func TestTrayToggleTunPendingPreservesSettingAndRequestsElevation(t *testing.T) {
+	resetProxyTestState(t)
+	origAdmin := isAdminFn
+	origEmit := trayEmitEventFn
+	origShow := trayShowWindowFn
+	t.Cleanup(func() {
+		isAdminFn = origAdmin
+		trayEmitEventFn = origEmit
+		trayShowWindowFn = origShow
+	})
+
+	home := t.TempDir()
+	t.Setenv("VPSLADDER_HOME", home)
+	app := NewApp()
+	app.setContext(context.Background())
+
+	if err := app.updateSettings(func(s *settings) {
+		s.TunMode = true
+		s.TunNoticeCount = maxTunNoticeCount
+	}); err != nil {
+		t.Fatal(err)
+	}
+	isAdminFn = func() bool { return false }
+	proxyMu.Lock()
+	activeTunMode = false
+	activeTunPending = true
+	proxyMu.Unlock()
+
+	view := app.snapshotTrayPopupView()
+	if !view.TunPending || view.TunModeText != "待提权" {
+		t.Fatalf("待提权态应展示「待提权」：TunPending=%v text=%q", view.TunPending, view.TunModeText)
+	}
+	layout := computeTrayPopupLayout(1.0, view)
+	if layout.Items[4].Badge != "待提权" || layout.Items[4].BadgeKind != "warn" {
+		t.Fatalf("TUN 行徽标应为 warn/待提权，实际 %+v", layout.Items[4])
+	}
+
+	var showCalls atomic.Int32
+	var emitted []string
+	trayShowWindowFn = func(_ context.Context) { showCalls.Add(1) }
+	trayEmitEventFn = func(_ context.Context, name string, _ ...any) { emitted = append(emitted, name) }
+
+	app.trayToggleTun()
+	if len(emitted) != 1 || emitted[0] != "tray:request-tun-on" {
+		t.Fatalf("待提权态点击托盘 TUN 应派发 tray:request-tun-on，实际 %v", emitted)
+	}
+	if !app.TunMode() {
+		t.Fatal("待提权态点击托盘 TUN 绝不可静默关闭持久化 settings.TunMode")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && showCalls.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if showCalls.Load() == 0 {
+		t.Fatal("待提权态点击托盘 TUN 应唤起主窗口")
+	}
+}
+
 // TestTraySecondaryActionAutomaticFallbackToNative 验证自定义面板成功接管、初始化失败自动回退、配置/参数强制原生、运行期失效回退。
 func TestTraySecondaryActionAutomaticFallbackToNative(t *testing.T) {
 	origSetSec := traySetSecondaryTappedFn
@@ -376,29 +441,114 @@ func TestTraySecondaryActionAutomaticFallbackToNative(t *testing.T) {
 	}
 }
 
-// TestTrayPopupRealWin32WindowCreateAndClose 验证真实 Windows Win32 自定义托盘窗口创建与优雅销毁无泄漏无卡死。
+// TestTrayPopupRealWin32WindowCreateAndClose 回归 R2/R3：
+// 使用独立实例验证按 HWND 路由的真实 Win32 窗口生命周期：显示 -> 键盘导航回车触发动作 -> 失焦隐藏与防抖时间戳 ->
+// 左键点击命中分发 -> Esc 隐藏 -> Close() 防竞态与 HWND 注册表清理。
 func TestTrayPopupRealWin32WindowCreateAndClose(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("VPSLADDER_HOME", home)
 	app := NewApp()
 
-	ctrl := &trayPopupController{hoverIdx: -1, focusIdx: -1}
+	actCh := make(chan trayPopupAction, 4)
+	ctrl := &trayPopupController{
+		hoverIdx: -1,
+		focusIdx: -1,
+		onAction: func(a trayPopupAction) { actCh <- a },
+	}
 	if err := ctrl.Start(app); err != nil {
 		t.Fatalf("创建真实 Win32 托盘面板窗口失败: %v", err)
 	}
 	if !ctrl.ready.Load() {
 		t.Fatal("窗口创建完成后 ready 应为 true")
 	}
+	ctrl.mu.Lock()
+	hwnd := ctrl.hwnd
+	ctrl.view = buildTrayPopupView(
+		&ProxyStatus{Running: true, Profile: "n1", Node: "reality", Nodes: []string{"reality", "hy2"}, RouteMode: "rule"},
+		false, "n1", []string{"n1", "n2"}, []string{"reality", "hy2"}, "reality", false,
+	)
+	ctrl.cursor = winPoint{X: 400, Y: 400}
+	ctrl.mu.Unlock()
+	if hwnd == 0 || lookupTrayPopupWindow(hwnd) != ctrl {
+		t.Fatalf("窗口应注册到 HWND 路由表指向当前独立实例: hwnd=%x", hwnd)
+	}
+
+	waitVisible := func(want bool) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if ctrl.isVisible() == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("等待窗口 visible=%v 超时（当前 %v）", want, ctrl.isVisible())
+	}
+
+	// 1. 真实 WM_APP_SHOW 展示 -> 键盘 Down + Return 触发第 0 项（停止代理）并自动隐藏
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppShow, 0, 0)
+	waitVisible(true)
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMKeyDown, popupVKDown, 0)
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMKeyDown, popupVKReturn, 0)
+	select {
+	case got := <-actCh:
+		if got != trayPopupActToggle {
+			t.Fatalf("键盘回车期望触发 trayPopupActToggle，实际 %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("键盘回车未触发动作")
+	}
+	waitVisible(false)
+
+	// 2. 再次展示 -> 真实 WM_ACTIVATE(WA_INACTIVE) 失焦自动隐藏并记录防抖时间戳
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppShow, 0, 0)
+	waitVisible(true)
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMActivate, popupWAInactive, 0)
+	waitVisible(false)
+	if ctrl.lastHideNano.Load() <= 0 {
+		t.Fatal("WA_INACTIVE 失焦隐藏应记录防抖时间戳")
+	}
+
+	// 3. 再次展示 -> 真实 WM_LBUTTONUP 命中 TUN 模式行并分发 trayPopupActTunMode
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppShow, 0, 0)
+	waitVisible(true)
+	ctrl.mu.Lock()
+	tunRect := ctrl.layout.Items[4].Rect
+	ctrl.mu.Unlock()
+	cx := (tunRect.Left + tunRect.Right) / 2
+	cy := (tunRect.Top + tunRect.Bottom) / 2
+	lParam := uintptr(uint16(cx)) | (uintptr(uint16(cy)) << 16)
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMLButtonUp, 0, lParam)
+	select {
+	case got := <-actCh:
+		if got != trayPopupActTunMode {
+			t.Fatalf("点击 TUN 行期望触发 trayPopupActTunMode，实际 %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("点击 TUN 行未触发动作")
+	}
+	waitVisible(false)
+
+	// 4. 再次展示 -> Esc 键隐藏且不触发任何动作
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppShow, 0, 0)
+	waitVisible(true)
+	_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMKeyDown, popupVKEscape, 0)
+	waitVisible(false)
+
+	// 5. Close() 置 closing 标志并阻止后续 Toggle、优雅销毁窗口且从 HWND 表注销
 	ctrl.Close()
+	if ctrl.Toggle(app) {
+		t.Fatal("closing 期间 Toggle 不应继续派发")
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !ctrl.ready.Load() {
+		if !ctrl.ready.Load() && lookupTrayPopupWindow(hwnd) == nil {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatal("Close 后 Win32 托盘面板消息循环未在 2 秒内退出")
+	t.Fatal("Close 后 Win32 托盘面板消息循环未在 2 秒内退出或未注销 HWND")
 }
 
 // TestFilterRelaunchArgsPreservesNativeTrayMenuFlag 验证 --native-tray-menu 在提权重启白名单中保留，未知参数仍被剔除。
@@ -486,15 +636,28 @@ func TestTrayPopupRealGDIPaintSmoke(t *testing.T) {
 		Down:      184320,
 		Up:        24576,
 		Uptime:    "12:34",
-	}, true, "edge-tokyo", []string{"edge-tokyo", "demo-lax"}, []string{"reality", "hy2"}, "reality")
+	}, true, "edge-tokyo", []string{"edge-tokyo", "demo-lax"}, []string{"reality", "hy2"}, "reality", false)
 	idleView := buildTrayPopupView(&ProxyStatus{
 		Running:     false,
 		LastProfile: "demo-node",
 		RouteMode:   "rule",
-	}, false, "demo-node", []string{"demo-node", "edge-tokyo"}, []string{"reality", "hy2"}, "hy2")
+		TunPending:  true,
+	}, false, "demo-node", []string{"demo-node", "edge-tokyo"}, []string{"reality", "hy2"}, "hy2", true)
 
 	img1 := renderView(1.5, connView, 1, -1)
 	img2 := renderView(1.5, idleView, 4, 6)
+
+	// R3：20 轮双缓冲 GDI 完整绘制前后核对进程 GDI 句柄计数，确保零 GDI 句柄泄漏
+	procGetGuiResources := modUser32Tray.NewProc("GetGuiResources")
+	hProc := windows.CurrentProcess()
+	gdiBefore, _, _ := procGetGuiResources.Call(uintptr(hProc), 0)
+	for i := 0; i < 20; i++ {
+		_ = renderView(1.5, connView, i%8, (i+1)%8)
+	}
+	gdiAfter, _, _ := procGetGuiResources.Call(uintptr(hProc), 0)
+	if gdiAfter > gdiBefore {
+		t.Fatalf("20 轮 GDI 绘制后检测到 GDI 句柄增长（疑似泄漏）: before=%d after=%d", gdiBefore, gdiAfter)
+	}
 
 	if outDir := os.Getenv("VPSLADDER_DUMP_POPUP_PREVIEW"); outDir != "" {
 		for name, im := range map[string]*image.NRGBA{"tray_popup_connected.png": img1, "tray_popup_idle.png": img2} {

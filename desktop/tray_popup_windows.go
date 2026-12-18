@@ -255,7 +255,8 @@ type trayPopupView struct {
 	SysProxyText        string // 已开 | 已关 | TUN 接管
 	SysDisabled         bool
 	TunMode             bool
-	TunModeText         string // 已开 | 已关
+	TunPending          bool
+	TunModeText         string // 已开 | 待提权 | 已关
 	AutostartOn         bool
 }
 
@@ -263,7 +264,7 @@ type trayPopupItem struct {
 	Action    trayPopupAction
 	Label     string
 	Badge     string
-	BadgeKind string // "" | "ok" | "muted" | "accent"
+	BadgeKind string // "" | "ok" | "warn" | "muted" | "accent"
 	Rect      winRect
 	Primary   bool
 	Footer    bool
@@ -319,7 +320,7 @@ func shortProtocolLabel(proto string) string {
 }
 
 // buildTrayPopupView 根据最新 ProxyStatus 与节点/协议列表构造托盘面板展示数据，与主界面口径一致。
-func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string, profileNames, availProtos []string, effectiveProto string) trayPopupView {
+func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string, profileNames, availProtos []string, effectiveProto string, tunPending bool) trayPopupView {
 	v := trayPopupView{
 		AutostartOn:       autostart,
 		ToggleLabel:       "启动代理",
@@ -329,6 +330,7 @@ func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string,
 		SwitchProtoDis:    true,
 		SysProxyText:      "已关",
 		SysDisabled:       true,
+		TunPending:        tunPending,
 		TunModeText:       "已关",
 	}
 
@@ -336,17 +338,23 @@ func buildTrayPopupView(st *ProxyStatus, autostart bool, fallbackProfile string,
 	if st != nil {
 		v.Running = st.Running
 		v.TunMode = st.TunMode
+		v.TunPending = tunPending || st.TunPending
 		v.SysProxyOn = st.SysProxy
 		v.HasError = st.Error != ""
 		v.ErrorSummary = st.Error
 		if st.TunMode {
+			v.TunPending = false
 			v.TunModeText = "已开"
+		} else if v.TunPending {
+			v.TunModeText = "待提权"
 		}
 		if st.Running && st.Profile != "" {
 			curProf = st.Profile
 		} else if st.LastProfile != "" {
 			curProf = st.LastProfile
 		}
+	} else if v.TunPending {
+		v.TunModeText = "待提权"
 	}
 
 	if nextProf := nextProfileInCycle(profileNames, curProf); nextProf != "" {
@@ -462,6 +470,8 @@ func computeTrayPopupLayout(scale float64, view trayPopupView) trayPopupLayout {
 	tunKind := "muted"
 	if view.TunMode {
 		tunKind = "ok"
+	} else if view.TunPending {
+		tunKind = "warn"
 	}
 	autoBadge := "已关"
 	autoKind := "muted"
@@ -663,6 +673,7 @@ type trayPopupController struct {
 	hwnd          uintptr
 	ready         atomic.Bool
 	visible       atomic.Bool
+	closing       atomic.Bool
 	lastHideNano  atomic.Int64
 	view          trayPopupView
 	layout        trayPopupLayout
@@ -672,15 +683,37 @@ type trayPopupController struct {
 	trackingMouse bool
 	dwmRounded    bool
 	refreshBusy   atomic.Bool
+	onAction      func(trayPopupAction) // 仅测试注入：拦截真实窗口点击/键盘动作分发
 }
 
 var (
-	trayPopup              = &trayPopupController{hoverIdx: -1, focusIdx: -1}
-	trayPopupWndProcOnce   sync.Once
-	trayPopupWndProcPtr    uintptr
-	trayPopupClassRegOnce  sync.Once
-	trayPopupClassRegErr   error
+	trayPopup             = &trayPopupController{hoverIdx: -1, focusIdx: -1}
+	trayPopupByHWNDMu     sync.RWMutex
+	trayPopupByHWND       = make(map[uintptr]*trayPopupController)
+	trayPopupWndProcOnce  sync.Once
+	trayPopupWndProcPtr   uintptr
+	trayPopupClassRegOnce sync.Once
+	trayPopupClassRegErr  error
 )
+
+func registerTrayPopupWindow(hwnd uintptr, c *trayPopupController) {
+	trayPopupByHWNDMu.Lock()
+	trayPopupByHWND[hwnd] = c
+	trayPopupByHWNDMu.Unlock()
+}
+
+func lookupTrayPopupWindow(hwnd uintptr) *trayPopupController {
+	trayPopupByHWNDMu.RLock()
+	c := trayPopupByHWND[hwnd]
+	trayPopupByHWNDMu.RUnlock()
+	return c
+}
+
+func unregisterTrayPopupWindow(hwnd uintptr) {
+	trayPopupByHWNDMu.Lock()
+	delete(trayPopupByHWND, hwnd)
+	trayPopupByHWNDMu.Unlock()
+}
 
 func (c *trayPopupController) isVisible() bool {
 	return c.visible.Load()
@@ -691,6 +724,7 @@ func (c *trayPopupController) Start(a *App) error {
 	if c.ready.Load() {
 		return nil
 	}
+	c.closing.Store(false)
 	readyCh := make(chan error, 1)
 	go func() {
 		goruntime.LockOSThread()
@@ -699,8 +733,12 @@ func (c *trayPopupController) Start(a *App) error {
 			c.ready.Store(false)
 			c.visible.Store(false)
 			c.mu.Lock()
+			h := c.hwnd
 			c.hwnd = 0
 			c.mu.Unlock()
+			if h != 0 {
+				unregisterTrayPopupWindow(h)
+			}
 		}()
 		defer func() {
 			if r := recover(); r != nil {
@@ -713,6 +751,7 @@ func (c *trayPopupController) Start(a *App) error {
 			readyCh <- err
 			return
 		}
+		registerTrayPopupWindow(hwnd, c)
 		c.mu.Lock()
 		c.app = a
 		c.hwnd = hwnd
@@ -798,7 +837,7 @@ func (c *trayPopupController) createHiddenWindow() (uintptr, error) {
 
 // Toggle 异步切换显示/隐藏（绝不阻塞 systray 消息泵）。
 func (c *trayPopupController) Toggle(a *App) bool {
-	if !c.ready.Load() {
+	if !c.ready.Load() || c.closing.Load() {
 		return false
 	}
 	nowNano := time.Now().UnixNano()
@@ -811,7 +850,13 @@ func (c *trayPopupController) Toggle(a *App) bool {
 	_, _, _ = popupProcGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 
 	go func() {
+		if c.closing.Load() {
+			return
+		}
 		view := a.snapshotTrayPopupView()
+		if c.closing.Load() {
+			return
+		}
 		c.mu.Lock()
 		hwnd := c.hwnd
 		c.view = view
@@ -819,7 +864,7 @@ func (c *trayPopupController) Toggle(a *App) bool {
 		c.hoverIdx = -1
 		c.focusIdx = -1
 		c.mu.Unlock()
-		if hwnd != 0 {
+		if hwnd != 0 && !c.closing.Load() {
 			_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppShow, 0, 0)
 		}
 	}()
@@ -836,19 +881,20 @@ func (c *trayPopupController) Hide() {
 }
 
 func (c *trayPopupController) RefreshView(view trayPopupView) {
-	if !c.visible.Load() {
+	if !c.visible.Load() || c.closing.Load() {
 		return
 	}
 	c.mu.Lock()
 	hwnd := c.hwnd
 	c.view = view
 	c.mu.Unlock()
-	if hwnd != 0 {
+	if hwnd != 0 && !c.closing.Load() {
 		_, _, _ = popupProcPostMessageW.Call(hwnd, popupWMAppRefresh, 0, 0)
 	}
 }
 
 func (c *trayPopupController) Close() {
+	c.closing.Store(true)
 	c.mu.Lock()
 	hwnd := c.hwnd
 	c.mu.Unlock()
@@ -965,7 +1011,12 @@ func (c *trayPopupController) invokeAction(hwnd uintptr, act trayPopupAction) {
 	c.hideOnUIThread(hwnd, false)
 	c.mu.Lock()
 	a := c.app
+	hook := c.onAction
 	c.mu.Unlock()
+	if hook != nil {
+		hook(act)
+		return
+	}
 	if a == nil {
 		return
 	}
@@ -990,10 +1041,16 @@ func (c *trayPopupController) invokeAction(hwnd uintptr, act trayPopupAction) {
 }
 
 func trayPopupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	c := trayPopup
+	c := lookupTrayPopupWindow(hwnd)
+	if c == nil {
+		ret, _, _ := popupProcDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return ret
+	}
 	switch msg {
 	case popupWMAppShow:
-		c.showOnUIThread(hwnd)
+		if !c.closing.Load() {
+			c.showOnUIThread(hwnd)
+		}
 		return 0
 
 	case popupWMAppHide:
@@ -1001,17 +1058,19 @@ func trayPopupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		return 0
 
 	case popupWMAppRefresh:
-		c.refreshOnUIThread(hwnd)
+		if !c.closing.Load() {
+			c.refreshOnUIThread(hwnd)
+		}
 		return 0
 
 	case popupWMTimer:
-		if wParam == popupTimerRefresh && c.visible.Load() && c.refreshBusy.CompareAndSwap(false, true) {
+		if wParam == popupTimerRefresh && c.visible.Load() && !c.closing.Load() && c.refreshBusy.CompareAndSwap(false, true) {
 			c.mu.Lock()
 			a := c.app
 			c.mu.Unlock()
 			go func() {
 				defer c.refreshBusy.Store(false)
-				if a != nil && c.visible.Load() {
+				if a != nil && c.visible.Load() && !c.closing.Load() {
 					c.RefreshView(a.snapshotTrayPopupView())
 				}
 			}()
@@ -1139,6 +1198,7 @@ func trayPopupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		return 0
 
 	case popupWMDestroy:
+		unregisterTrayPopupWindow(hwnd)
 		_, _, _ = popupProcPostQuitMessage.Call(0)
 		return 0
 	}
@@ -1163,6 +1223,8 @@ type popupPalette struct {
 	accentText    uint32
 	ok            uint32
 	okBg          uint32
+	warn          uint32
+	warnBg        uint32
 	danger        uint32
 	dangerBg      uint32
 	dangerHover   uint32
@@ -1200,7 +1262,7 @@ func activePopupPalette() popupPalette {
 			bg: bg, border: fg, cardBg: btn, cardBorder: fg, divider: muted,
 			textPrimary: fg, textSecondary: fg, textMuted: muted,
 			accent: hl, accentHover: hl, accentText: hlFg,
-			ok: fg, okBg: btn, danger: fg, dangerBg: btn, dangerHover: hl, dangerBorder: fg,
+			ok: fg, okBg: btn, warn: fg, warnBg: btn, danger: fg, dangerBg: btn, dangerHover: hl, dangerBorder: fg,
 			rowHover: hl, focusRing: hl, pillBg: btn,
 		}
 	}
@@ -1218,6 +1280,8 @@ func activePopupPalette() popupPalette {
 		accentText:    rgbToBGR(0xff, 0xff, 0xff),
 		ok:            rgbToBGR(0x35, 0xc2, 0x7e),
 		okBg:          rgbToBGR(0x11, 0x2a, 0x22),
+		warn:          rgbToBGR(0xf0, 0xb4, 0x29),
+		warnBg:        rgbToBGR(0x2c, 0x23, 0x13),
 		danger:        rgbToBGR(0xff, 0x78, 0x82),
 		dangerBg:      rgbToBGR(0x2a, 0x16, 0x1e),
 		dangerHover:   rgbToBGR(0x3a, 0x1d, 0x28),
@@ -1439,6 +1503,9 @@ func paintTrayPopup(dstDC uintptr, view trayPopupView, layout trayPopupLayout, h
 				case "ok":
 					bCol = pal.ok
 					bBg = pal.okBg
+				case "warn":
+					bCol = pal.warn
+					bBg = pal.warnBg
 				case "accent":
 					bCol = pal.accent
 					bBg = pal.pillBg

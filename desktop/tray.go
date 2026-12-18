@@ -226,7 +226,8 @@ func (a *App) snapshotTrayPopupView() trayPopupView {
 		availProtos = append([]string(nil), st.Nodes...)
 		targetProto = st.Node
 	}
-	return buildTrayPopupView(st, autostartEnabled(), targetProf, profileNames, availProtos, targetProto)
+	tunPending := (st != nil && st.TunPending) || (a.TunMode() && !isAdminFn())
+	return buildTrayPopupView(st, autostartEnabled(), targetProf, profileNames, availProtos, targetProto, tunPending)
 }
 
 func (a *App) trayTriggerSwitchProfile() {
@@ -375,10 +376,15 @@ func (a *App) traySwitchProto() {
 }
 
 func (a *App) trayToggleTun() {
-	want := !a.TunMode()
+	st := a.ProxyStatusNow()
+	tunActive := st != nil && st.TunMode
+	tunPending := (st != nil && st.TunPending) || (a.TunMode() && !isAdminFn())
+	// R1：以运行态 TunMode 与 TunPending 为准；当持久化 TunMode=true 但当前非管理员（待提权）时，
+	// 点击应引导提权开启而不是静默把 settings.TunMode 清掉。
+	want := !tunActive || tunPending
 	if want {
-		// 前三次风险确认未完成或非管理员需要 UAC 提权时，唤起主窗口走完整弹窗确认/提权流程
-		if a.TunNoticeCount() < maxTunNoticeCount || !isAdminFn() {
+		// 待提权、前三次风险确认未完成或非管理员需要 UAC 提权时，唤起主窗口走完整弹窗确认/提权流程
+		if tunPending || a.TunNoticeCount() < maxTunNoticeCount || !isAdminFn() {
 			a.trayShowWindowAsync()
 			if ctx := a.getContext(); ctx != nil {
 				trayEmitEventFn(ctx, "tray:request-tun-on")
