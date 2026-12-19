@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -198,10 +199,11 @@ func EncodeAppLink(p model.Plan) (string, error) {
 			return "", err
 		}
 		pin := strings.TrimSpace(p.Hy2.CertPinSHA256)
-		if pin != "" {
-			if err := validateSPKIPin(pin); err != nil {
-				return "", err
-			}
+		if pin == "" {
+			return "", errors.New("Hysteria2 缺少 SPKI 证书固定指纹（pin），无法生成安全的专用分享链接；请先刷新节点证书或仅分享 REALITY 协议")
+		}
+		if err := validateSPKIPin(pin); err != nil {
+			return "", err
 		}
 		cert := strings.TrimSpace(p.Hy2.CertSHA256)
 		if cert != "" {
@@ -385,10 +387,11 @@ func decodeAppLink(raw string) (model.Plan, error) {
 			return model.Plan{}, err
 		}
 		pin := strings.TrimSpace(pl.Hy2.Pin)
-		if pin != "" {
-			if err := validateSPKIPin(pin); err != nil {
-				return model.Plan{}, err
-			}
+		if pin == "" {
+			return model.Plan{}, errors.New("专用链接中的 Hysteria2 配置缺少 SPKI 证书固定指纹（pin），为防止未固定证书降级为不安全模式（insecure），已拒绝导入；请让对方使用新版重新导出")
+		}
+		if err := validateSPKIPin(pin); err != nil {
+			return model.Plan{}, err
 		}
 		cert := strings.TrimSpace(pl.Hy2.Cert)
 		if cert != "" {
@@ -511,10 +514,71 @@ func validateHost(host string) error {
 	if len(host) > 255 {
 		return errors.New("节点地址过长")
 	}
-	if hasControlChar(host) || strings.ContainsAny(host, " \t/\\?#'\"") {
+	if hasControlChar(host) {
 		return errors.New("节点地址包含非法字符")
 	}
+
+	// 可选方括号仅用于包裹合法 IPv6 字面量（且禁止携带网卡作用域 %zone）
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return errors.New("节点地址格式不合法")
+		}
+		inner := host[1 : len(host)-1]
+		addr, err := netip.ParseAddr(inner)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return errors.New("节点地址必须是合法的 IPv6 地址")
+		}
+		return nil
+	}
+
+	// 合法 IPv4 / IPv6 字面量（禁止携带网卡作用域 %zone）
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return errors.New("节点地址不允许包含网卡作用域标识")
+		}
+		return nil
+	}
+
+	// 严格白名单：仅允许标准域名或 punycode 主机名（RFC 1035 / RFC 1123）
+	if len(host) > 253 {
+		return errors.New("节点域名过长")
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return errors.New("节点地址格式不合法（须为合法 IP 或标准域名）")
+		}
+		if !isASCIIAlphaNum(label[0]) || !isASCIIAlphaNum(label[len(label)-1]) {
+			return errors.New("节点地址格式不合法（域名标签首尾须为字母或数字）")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isASCIIAlphaNum(c) && c != '-' {
+				return errors.New("节点地址包含非法字符（仅允许合法 IP 或标准域名）")
+			}
+		}
+	}
+	// 末级标签（TLD / 主机名）不能全为数字，避免将非法 IPv4（如 999.999.999.999）误判为域名
+	last := labels[len(labels)-1]
+	hasAlpha := false
+	for i := 0; i < len(last); i++ {
+		if isASCIIAlpha(last[i]) {
+			hasAlpha = true
+			break
+		}
+	}
+	if !hasAlpha {
+		return errors.New("节点地址格式不合法（须为合法 IP 或标准域名）")
+	}
 	return nil
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return isASCIIAlpha(c) || (c >= '0' && c <= '9')
 }
 
 func validatePort(label string, port int) error {

@@ -650,3 +650,189 @@ func TestReviewItem5BootstrapCertValidation(t *testing.T) {
 		t.Fatalf("openssl 失败时应 emit error 28，实际输出:\n%s", string(out))
 	}
 }
+
+func TestP1ShareGuardIptablesStrictErrorsAndIPv4OnlyCompat(t *testing.T) {
+	// 静态守卫：iptables 建链/挂接/添加计数与 DROP 规则处禁止静默 || true，且按 ip6tables -L -n 门控纯 IPv4 宿主机
+	if !strings.Contains(shareGuardScript, "ip6tables -L -n >/dev/null 2>&1") {
+		t.Fatal("share_guard.sh 必须以 ip6tables -L -n >/dev/null 2>&1 判断是否纳入 ip6tables 严格校验")
+	}
+	iptIdx := strings.Index(shareGuardScript, `elif [ "$BACKEND" = "iptables" ]; then`)
+	mvIdx := strings.Index(shareGuardScript, `mv -f "$NEW_USAGE" "$USAGE"`)
+	if iptIdx < 0 || mvIdx < 0 || iptIdx >= mvIdx {
+		t.Fatalf("share_guard.sh iptables 分支位置异常 (iptIdx=%d mvIdx=%d)", iptIdx, mvIdx)
+	}
+	iptBlock := shareGuardScript[iptIdx:mvIdx]
+	for _, line := range strings.Split(iptBlock, "\n") {
+		if strings.Contains(line, "|| true") {
+			if strings.Contains(line, "-N VPSLADDER_") ||
+				strings.Contains(line, "-I INPUT") ||
+				strings.Contains(line, "-I OUTPUT") ||
+				strings.Contains(line, "-A VPSLADDER_") ||
+				strings.Contains(line, "-I VPSLADDER_") ||
+				strings.Contains(line, "-j DROP") {
+				t.Fatalf("share_guard.sh iptables 分支不应静默吞错: %s", strings.TrimSpace(line))
+			}
+		}
+	}
+
+	shPath := findTestShell(t)
+	runGuard := func(t *testing.T, fakeIPT, fakeIP6T, limitsBody, initUsage string) (string, error, string) {
+		t.Helper()
+		dir := t.TempDir()
+		etcDir := filepath.Join(dir, "etc")
+		runDir := filepath.Join(dir, "run")
+		binDir := filepath.Join(dir, "bin")
+		for _, p := range []string{etcDir, runDir, binDir} {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		limitsPath := filepath.Join(etcDir, "share-limits.tsv")
+		usagePath := filepath.Join(etcDir, "share-usage.tsv")
+		if err := os.WriteFile(limitsPath, []byte(limitsBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(usagePath, []byte(initUsage), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// 强制屏蔽宿主机 nft，确保进入 BACKEND=iptables 分支
+		if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "iptables"), []byte(fakeIPT), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if fakeIP6T != "" {
+			if err := os.WriteFile(filepath.Join(binDir, "ip6tables"), []byte(fakeIP6T), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 将脚本中的 /etc/vpsladder 与 /run 路径重定向到临时目录
+		script := shareGuardScript
+		script = strings.ReplaceAll(script, "/etc/vpsladder", filepath.ToSlash(etcDir))
+		script = strings.ReplaceAll(script, "/run/vpsladder-share-guard.lock", filepath.ToSlash(filepath.Join(runDir, "guard.lock")))
+		script = strings.ReplaceAll(script, "/run/vpsladder", filepath.ToSlash(runDir))
+		scriptPath := filepath.Join(dir, "share_guard.sh")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command(shPath, filepath.ToSlash(scriptPath))
+		var env []string
+		origPath := ""
+		for _, kv := range os.Environ() {
+			if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+				origPath = kv[5:]
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env,
+			"VPSLADDER_GUARD_LOCKED=1",
+			"PATH="+binDir+string(os.PathListSeparator)+origPath,
+		)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		gotUsage, readErr := os.ReadFile(usagePath)
+		if readErr != nil {
+			t.Fatalf("读取 share-usage.tsv 失败: %v", readErr)
+		}
+		return string(out), err, string(gotUsage)
+	}
+
+	origUsage := "s-a1b2c3\t1024\t2048\t100\t200\t0\t\n"
+	activeLimits := "s-a1b2c3\t20001\t1\t1\t1\t0\t0\n"
+	blockedLimits := "s-a1b2c3\t20001\t1\t1\t0\t0\t0\n"
+
+	// 1) 模拟 iptables 建链失败：必须非零退出且保留原 share-usage.tsv
+	t.Run("iptables_chain_create_fail_preserves_usage", func(t *testing.T) {
+		failIPT := "#!/bin/sh\nif [ \"$1\" = \"-N\" ]; then echo 'iptables: Permission denied' >&2; exit 1; fi\nexit 1\n"
+		out, err, gotUsage := runGuard(t, failIPT, "", activeLimits, origUsage)
+		if err == nil {
+			t.Fatalf("iptables 建链失败时应返回非零退出码，实际成功:\n%s", out)
+		}
+		if !strings.Contains(out, "share-guard: iptables 创建 VPSLADDER_IN 链失败") {
+			t.Fatalf("iptables 建链失败应输出明确错误，实际输出:\n%s", out)
+		}
+		if gotUsage != origUsage {
+			t.Fatalf("iptables 失败后 share-usage.tsv 不应被覆盖:\nwant=%q\ngot =%q", origUsage, gotUsage)
+		}
+	})
+
+	// 2) 模拟 iptables 添加 DROP 规则失败：必须非零退出且保留原 share-usage.tsv
+	t.Run("iptables_drop_rule_fail_preserves_usage", func(t *testing.T) {
+		failDropIPT := `#!/bin/sh
+case "$*" in
+  *"-L VPSLADDER_"*"-n") exit 0 ;;
+  *"-C INPUT -j VPSLADDER_IN"*) exit 0 ;;
+  *"-C OUTPUT -j VPSLADDER_OUT"*) exit 0 ;;
+  *"-C VPSLADDER_"*"-j RETURN"*) exit 0 ;;
+  *"-C VPSLADDER_"*"-j DROP"*) exit 1 ;;
+  *"-I VPSLADDER_"*"-j DROP"*) echo 'iptables: No chain/target/match by that name.' >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+		out, err, gotUsage := runGuard(t, failDropIPT, "", blockedLimits, origUsage)
+		if err == nil {
+			t.Fatalf("iptables 添加 DROP 规则失败时应返回非零退出码，实际成功:\n%s", out)
+		}
+		if !strings.Contains(out, "share-guard: iptables 添加入站阻断规则失败") {
+			t.Fatalf("iptables 添加 DROP 失败应输出明确错误，实际输出:\n%s", out)
+		}
+		if gotUsage != origUsage {
+			t.Fatalf("iptables 添加 DROP 失败后 share-usage.tsv 不应被覆盖:\nwant=%q\ngot =%q", origUsage, gotUsage)
+		}
+	})
+
+	// 3) 纯 IPv4 宿主机（ip6tables -L -n 失败）且 iptables 正常时应成功并更新 usage
+	t.Run("ipv4_only_host_skips_unavailable_ip6tables", func(t *testing.T) {
+		okIPT := `#!/bin/sh
+case "$*" in
+  *"-C "*) exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+		unavailableIP6T := "#!/bin/sh\necho 'ip6tables: IPv6 disabled' >&2\nexit 1\n"
+		out, err, gotUsage := runGuard(t, okIPT, unavailableIP6T, blockedLimits, origUsage)
+		if err != nil {
+			t.Fatalf("纯 IPv4 宿主机（ip6tables 不可用）下应正常通过，实际失败: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "BACKEND=iptables") {
+			t.Fatalf("输出应包含 BACKEND=iptables，实际:\n%s", out)
+		}
+		if !strings.Contains(gotUsage, "\t1\tmanual\n") {
+			t.Fatalf("成功执行后 share-usage.tsv 应更新为 manual 封禁状态，实际 %q", gotUsage)
+		}
+	})
+
+	// 4) 双栈宿主机（ip6tables -L -n 成功）若 ip6tables 下发规则失败，也必须非零退出且不覆盖 share-usage.tsv
+	t.Run("dual_stack_ip6tables_rule_fail_preserves_usage", func(t *testing.T) {
+		okIPT := `#!/bin/sh
+case "$*" in
+  *"-C "*) exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+		failRuleIP6T := `#!/bin/sh
+case "$*" in
+  "-L -n") exit 0 ;;
+  "-L VPSLADDER_"*"-n") exit 0 ;;
+  "-C INPUT -j VPSLADDER_IN"|"-C OUTPUT -j VPSLADDER_OUT") exit 0 ;;
+  "-C VPSLADDER_"*) exit 1 ;;
+  "-A VPSLADDER_"*) echo 'ip6tables: failed to append rule' >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+		out, err, gotUsage := runGuard(t, okIPT, failRuleIP6T, activeLimits, origUsage)
+		if err == nil {
+			t.Fatalf("双栈宿主机 ip6tables 下发规则失败时应返回非零退出码，实际成功:\n%s", out)
+		}
+		if !strings.Contains(out, "share-guard: ip6tables 添加入站计数规则失败") {
+			t.Fatalf("ip6tables 下发规则失败应输出明确错误，实际输出:\n%s", out)
+		}
+		if gotUsage != origUsage {
+			t.Fatalf("ip6tables 规则下发失败后 share-usage.tsv 不应被覆盖:\nwant=%q\ngot =%q", origUsage, gotUsage)
+		}
+	})
+}

@@ -264,3 +264,167 @@ func TestV141AllowlistsChatPunctuationAndRuneLimit(t *testing.T) {
 		t.Fatal("R8 超过 128 个字符的名称应拒绝")
 	}
 }
+
+func TestP2Hy2MissingPinRejectedAndPinnedAllowed(t *testing.T) {
+	makeApp := func(m map[string]any) string {
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "vpsladder://import?d=" + base64.RawURLEncoding.EncodeToString(b)
+	}
+
+	spki := sha256.Sum256([]byte("valid-hy2-spki-public-key"))
+	validPin := base64.StdEncoding.EncodeToString(spki[:])
+	cert := sha256.Sum256([]byte("valid-hy2-der-cert"))
+	validCertHex := hex.EncodeToString(cert[:])
+
+	// 无 pin 攻击样本：缺 pin / 空 pin / 空白 pin / 仅含 cert 缺 pin / 双协议里 hy2 缺 pin，全部必须拒绝
+	attackCases := []struct {
+		name string
+		link string
+	}{
+		{
+			"omitted_pin",
+			makeApp(map[string]any{
+				"v": 1, "name": "evil-hy2", "host": "203.0.113.10",
+				"hy2": map[string]any{"port": 8443, "password": "pw"},
+			}),
+		},
+		{
+			"empty_pin",
+			makeApp(map[string]any{
+				"v": 1, "name": "evil-hy2", "host": "203.0.113.10",
+				"hy2": map[string]any{"port": 8443, "password": "pw", "pin": ""},
+			}),
+		},
+		{
+			"whitespace_pin",
+			makeApp(map[string]any{
+				"v": 1, "name": "evil-hy2", "host": "203.0.113.10",
+				"hy2": map[string]any{"port": 8443, "password": "pw", "pin": "   "},
+			}),
+		},
+		{
+			"cert_hex_only_without_spki_pin",
+			makeApp(map[string]any{
+				"v": 1, "name": "evil-hy2", "host": "203.0.113.10",
+				"hy2": map[string]any{"port": 8443, "password": "pw", "cert": validCertHex},
+			}),
+		},
+		{
+			"dual_protocol_hy2_missing_pin",
+			makeApp(map[string]any{
+				"v": 1, "name": "evil-dual", "host": "203.0.113.10",
+				"reality": map[string]any{
+					"port": 443, "uuid": "11111111-2222-3333-4444-555555555555",
+					"pbk": "PUBKEY123", "sid": "a1b2c3d4", "sni": "gateway.icloud.com",
+				},
+				"hy2": map[string]any{"port": 8443, "password": "pw"},
+			}),
+		},
+	}
+	for _, tc := range attackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Decode(tc.link); err == nil {
+				t.Fatalf("无 pin 攻击样本 %s 不应通过 Decode（禁止静默进入 insecure 模式）", tc.name)
+			}
+		})
+	}
+
+	// 编码端同样禁止导出无 SPKI pin 的 Hysteria2 专用链接
+	unpinnedPlan := sampleDualPlan()
+	unpinnedPlan.Hy2.CertPinSHA256 = ""
+	if _, err := EncodeAppLink(unpinnedPlan); err == nil {
+		t.Fatal("EncodeAppLink 对缺少 SPKI pin 的 Hysteria2 方案应返回错误")
+	}
+
+	// 有 pin 对照样本：单协议 Hy2 与双协议均正常通过并完整保留 SPKI pin
+	pinnedOnly := makeApp(map[string]any{
+		"v": 1, "name": "safe-hy2", "host": "203.0.113.10",
+		"hy2": map[string]any{"port": 8443, "password": "pw", "pin": validPin, "cert": validCertHex},
+	})
+	parsed, err := Decode(pinnedOnly)
+	if err != nil {
+		t.Fatalf("有合法 SPKI pin 的对照样本解码失败: %v", err)
+	}
+	if !parsed.Plan.UseHy2 || parsed.Plan.Hy2.CertPinSHA256 != validPin || parsed.Plan.Hy2.CertSHA256 != validCertHex {
+		t.Fatalf("有 pin 对照样本字段不匹配: %+v", parsed.Plan.Hy2)
+	}
+}
+
+func TestP3ValidateHostStrictAllowlist(t *testing.T) {
+	validHosts := []string{
+		"203.0.113.10",
+		"2001:db8::1",
+		"[2001:db8::1]",
+		"vps.example.com",
+		"sg-01.my-vps.example.com",
+		"123.example.com",
+		"xn--bcher-kva.example",
+		"node.xn--fiqs8s",
+		"VPS.Example.COM",
+	}
+	for _, h := range validHosts {
+		if err := validateHost(h); err != nil {
+			t.Fatalf("合法主机名/IP %q 不应被拒绝: %v", h, err)
+		}
+	}
+
+	badHosts := []string{
+		"",
+		"203.0.113.10;$(id)",
+		"203.0.113.10;rm -rf /",
+		"203.0.113.10&whoami",
+		"203.0.113.10|cat",
+		"vps.example.com$(uname)",
+		"vps.example.com`id`",
+		"-oProxyCommand=sh",
+		"vps-.example.com",
+		".example.com",
+		"example.com.",
+		"a..example.com",
+		"999.999.999.999",
+		"12345",
+		"[203.0.113.10]",
+		"[2001:db8::1",
+		"2001:db8::1]",
+		"[2001:db8::1%eth0]",
+		"2001:db8::1%eth0",
+		"example.com:443",
+		"节点.example.com",
+		"1.2.3.4\nmalicious",
+	}
+	for _, h := range badHosts {
+		if err := validateHost(h); err == nil {
+			t.Fatalf("非法/注入主机样本 %q 必须被严格白名单拦截", h)
+		}
+	}
+
+	// 端到端校验：含 203.0.113.10;$(id) 的 vpsladder:// 专用链接必须被 Decode 拒绝
+	b, _ := json.Marshal(map[string]any{
+		"v": 1, "name": "cmd-inject", "host": "203.0.113.10;$(id)",
+		"reality": map[string]any{
+			"port": 443, "uuid": "11111111-2222-3333-4444-555555555555",
+			"pbk": "PUBKEY123", "sid": "a1b2c3d4", "sni": "gateway.icloud.com",
+		},
+	})
+	evilLink := "vpsladder://import?d=" + base64.RawURLEncoding.EncodeToString(b)
+	if _, err := Decode(evilLink); err == nil {
+		t.Fatal("包含 203.0.113.10;$(id) 的专用链接必须被 Decode 拦截")
+	}
+
+	// 端到端校验：带方括号 IPv6 与 punycode 域名的专用链接可正常编解码
+	for _, host := range []string{"[2001:db8::1]", "xn--bcher-kva.example"} {
+		p := sampleDualPlan()
+		p.Host = host
+		link, err := EncodeAppLink(p)
+		if err != nil {
+			t.Fatalf("EncodeAppLink(%q) 失败: %v", host, err)
+		}
+		got, err := Decode(link)
+		if err != nil || got.Plan.Host != host {
+			t.Fatalf("Decode(%q) 失败: err=%v got=%+v", host, err, got.Plan)
+		}
+	}
+}

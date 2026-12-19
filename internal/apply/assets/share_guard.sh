@@ -298,12 +298,36 @@ if [ "$BACKEND" = "nft" ]; then
     fi
   done
 elif [ "$BACKEND" = "iptables" ]; then
-  for ipt in iptables ip6tables; do
-    command -v "$ipt" >/dev/null 2>&1 || continue
-    "$ipt" -N VPSLADDER_IN 2>/dev/null || true
-    "$ipt" -N VPSLADDER_OUT 2>/dev/null || true
-    "$ipt" -C INPUT -j VPSLADDER_IN 2>/dev/null || "$ipt" -I INPUT 1 -j VPSLADDER_IN 2>/dev/null || true
-    "$ipt" -C OUTPUT -j VPSLADDER_OUT 2>/dev/null || "$ipt" -I OUTPUT 1 -j VPSLADDER_OUT 2>/dev/null || true
+  IPT_TOOLS="iptables"
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -L -n >/dev/null 2>&1; then
+    IPT_TOOLS="iptables ip6tables"
+  fi
+
+  for ipt in $IPT_TOOLS; do
+    if ! "$ipt" -L VPSLADDER_IN -n >/dev/null 2>&1; then
+      if ! "$ipt" -N VPSLADDER_IN; then
+        echo "share-guard: $ipt 创建 VPSLADDER_IN 链失败，已中止以避免在未生效状态覆盖 share-usage.tsv" >&2
+        exit 34
+      fi
+    fi
+    if ! "$ipt" -L VPSLADDER_OUT -n >/dev/null 2>&1; then
+      if ! "$ipt" -N VPSLADDER_OUT; then
+        echo "share-guard: $ipt 创建 VPSLADDER_OUT 链失败，已中止以避免在未生效状态覆盖 share-usage.tsv" >&2
+        exit 34
+      fi
+    fi
+    if ! "$ipt" -C INPUT -j VPSLADDER_IN >/dev/null 2>&1; then
+      if ! "$ipt" -I INPUT 1 -j VPSLADDER_IN; then
+        echo "share-guard: $ipt 挂接 INPUT -> VPSLADDER_IN 失败，已中止以避免在未生效状态覆盖 share-usage.tsv" >&2
+        exit 34
+      fi
+    fi
+    if ! "$ipt" -C OUTPUT -j VPSLADDER_OUT >/dev/null 2>&1; then
+      if ! "$ipt" -I OUTPUT 1 -j VPSLADDER_OUT; then
+        echo "share-guard: $ipt 挂接 OUTPUT -> VPSLADDER_OUT 失败，已中止以避免在未生效状态覆盖 share-usage.tsv" >&2
+        exit 34
+      fi
+    fi
 
     # V2: 用 --line-numbers 按行号从大到小删除已删分享的规则，避免 iptables -S 双引号注释在参数展开时匹配失败
     for chain in VPSLADDER_IN VPSLADDER_OUT; do
@@ -349,19 +373,45 @@ elif [ "$BACKEND" = "iptables" ]; then
         pr="${proto_flag%%:*}"
         on="${proto_flag##*:}"
         [ "$on" = "1" ] || continue
-        "$ipt" -C VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-share:${sid}:in:${pr}" -j RETURN 2>/dev/null || \
-          "$ipt" -A VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-share:${sid}:in:${pr}" -j RETURN 2>/dev/null || true
-        "$ipt" -C VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-share:${sid}:out:${pr}" -j RETURN 2>/dev/null || \
-          "$ipt" -A VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-share:${sid}:out:${pr}" -j RETURN 2>/dev/null || true
+        if ! "$ipt" -C VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-share:${sid}:in:${pr}" -j RETURN >/dev/null 2>&1; then
+          if ! "$ipt" -A VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-share:${sid}:in:${pr}" -j RETURN; then
+            echo "share-guard: $ipt 添加入站计数规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+            exit 35
+          fi
+        fi
+        if ! "$ipt" -C VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-share:${sid}:out:${pr}" -j RETURN >/dev/null 2>&1; then
+          if ! "$ipt" -A VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-share:${sid}:out:${pr}" -j RETURN; then
+            echo "share-guard: $ipt 添加出站计数规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+            exit 35
+          fi
+        fi
 
         if [ "$sblk" = "1" ]; then
-          "$ipt" -C VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || \
-            "$ipt" -I VPSLADDER_IN 1 -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || true
-          "$ipt" -C VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || \
-            "$ipt" -I VPSLADDER_OUT 1 -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || true
+          if ! "$ipt" -C VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP >/dev/null 2>&1; then
+            if ! "$ipt" -I VPSLADDER_IN 1 -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP; then
+              echo "share-guard: $ipt 添加入站阻断规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+              exit 35
+            fi
+          fi
+          if ! "$ipt" -C VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP >/dev/null 2>&1; then
+            if ! "$ipt" -I VPSLADDER_OUT 1 -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP; then
+              echo "share-guard: $ipt 添加出站阻断规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+              exit 35
+            fi
+          fi
         else
-          "$ipt" -D VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || true
-          "$ipt" -D VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP 2>/dev/null || true
+          if "$ipt" -C VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP >/dev/null 2>&1; then
+            if ! "$ipt" -D VPSLADDER_IN -p "$pr" --dport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP; then
+              echo "share-guard: $ipt 移除入站阻断规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+              exit 35
+            fi
+          fi
+          if "$ipt" -C VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP >/dev/null 2>&1; then
+            if ! "$ipt" -D VPSLADDER_OUT -p "$pr" --sport "$sport" -m comment --comment "vpsladder-block:${sid}:${pr}" -j DROP; then
+              echo "share-guard: $ipt 移除出站阻断规则失败 (${sid}/${pr}/${sport})，已中止" >&2
+              exit 35
+            fi
+          fi
         fi
       done
     done <"$PLAN_FILE"
