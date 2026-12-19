@@ -102,18 +102,31 @@ func TestOpenFolderRejectsFilesAndUNC(t *testing.T) {
 		t.Fatal("通过 .. 逃逸到数据目录上层应被拒绝")
 	}
 
+	wantRoot, err := canonicalDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSub, err := canonicalDir(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExp, err := canonicalDir(exportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	gotRoot, err := validateLocalDirInScope(root, root)
-	if err != nil || !isSameDir(gotRoot, root) {
-		t.Fatalf("数据目录自身应通过校验: got=%q err=%v", gotRoot, err)
+	if err != nil || !isSameDir(gotRoot, wantRoot) {
+		t.Fatalf("数据目录自身应通过校验: got=%q want=%q err=%v", gotRoot, wantRoot, err)
 	}
 	gotSub, err := validateLocalDirInScope(sub, root)
-	if err != nil || !isSameDir(gotSub, sub) {
-		t.Fatalf("数据目录子目录应通过校验: got=%q err=%v", gotSub, err)
+	if err != nil || !isSameDir(gotSub, wantSub) {
+		t.Fatalf("数据目录子目录应通过校验: got=%q want=%q err=%v", gotSub, wantSub, err)
 	}
 	// 精确匹配最近导出目录应放行，但其子目录与无关目录应被拒绝
 	gotExp, err := validateLocalDirInScope(exportDir, root, exportDir)
-	if err != nil || !isSameDir(gotExp, exportDir) {
-		t.Fatalf("精确匹配的最近导出目录应通过校验: got=%q err=%v", gotExp, err)
+	if err != nil || !isSameDir(gotExp, wantExp) {
+		t.Fatalf("精确匹配的最近导出目录应通过校验: got=%q want=%q err=%v", gotExp, wantExp, err)
 	}
 	if _, err := validateLocalDirInScope(exportSub, root, exportDir); err == nil {
 		t.Fatal("最近导出目录的子目录不应被放行")
