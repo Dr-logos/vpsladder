@@ -61,29 +61,62 @@ func TestSelfCheckPortsIncludesFallbackMixedPort(t *testing.T) {
 	}
 }
 
-// TestOpenFolderRejectsFilesAndUNC 验证 OpenFolder 仅允许本地真实目录，拒绝文件与 UNC 远程路径（SEC-01）。
+// TestOpenFolderRejectsFilesAndUNC 验证 OpenFolder 仅允许数据目录（及其子目录）或精确记录的最近导出目录，拒绝文件、UNC、越界目录与前缀伪造（SEC-01）。
 func TestOpenFolderRejectsFilesAndUNC(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "sample.txt")
+	parent := t.TempDir()
+	root := filepath.Join(parent, "data")
+	sub := filepath.Join(root, "profiles", "demo")
+	siblingPrefix := filepath.Join(parent, "data-evil")
+	outside := filepath.Join(parent, "outside")
+	exportDir := filepath.Join(parent, "exports")
+	exportSub := filepath.Join(exportDir, "sub")
+	for _, d := range []string{root, sub, siblingPrefix, outside, exportDir, exportSub} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := filepath.Join(root, "sample.txt")
 	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := validateLocalDir(""); err == nil {
+	if _, err := validateLocalDirInScope("", root); err == nil {
 		t.Fatal("空路径应被拒绝")
 	}
-	if _, err := validateLocalDir(f); err == nil {
+	if _, err := validateLocalDirInScope(f, root); err == nil {
 		t.Fatal("普通文件路径应被拒绝")
 	}
-	if _, err := validateLocalDir(`\\attacker\share\dir`); err == nil {
+	if _, err := validateLocalDirInScope(`\\attacker\share\dir`, root); err == nil {
 		t.Fatal("UNC 反斜杠路径应被拒绝")
 	}
-	if _, err := validateLocalDir("//attacker/share/dir"); err == nil {
+	if _, err := validateLocalDirInScope("//attacker/share/dir", root); err == nil {
 		t.Fatal("UNC 正斜杠路径应被拒绝")
 	}
-	got, err := validateLocalDir(dir)
-	if err != nil || got != filepath.Clean(dir) {
-		t.Fatalf("合法本地目录应通过校验: got=%q err=%v", got, err)
+	if _, err := validateLocalDirInScope(outside, root); err == nil {
+		t.Fatal("数据目录之外的任意目录应被拒绝")
+	}
+	if _, err := validateLocalDirInScope(siblingPrefix, root); err == nil {
+		t.Fatal("同前缀兄弟目录（data-evil）应被拒绝")
+	}
+	if _, err := validateLocalDirInScope(filepath.Join(root, ".."), root); err == nil {
+		t.Fatal("通过 .. 逃逸到数据目录上层应被拒绝")
+	}
+
+	gotRoot, err := validateLocalDirInScope(root, root)
+	if err != nil || !isSameDir(gotRoot, root) {
+		t.Fatalf("数据目录自身应通过校验: got=%q err=%v", gotRoot, err)
+	}
+	gotSub, err := validateLocalDirInScope(sub, root)
+	if err != nil || !isSameDir(gotSub, sub) {
+		t.Fatalf("数据目录子目录应通过校验: got=%q err=%v", gotSub, err)
+	}
+	// 精确匹配最近导出目录应放行，但其子目录与无关目录应被拒绝
+	gotExp, err := validateLocalDirInScope(exportDir, root, exportDir)
+	if err != nil || !isSameDir(gotExp, exportDir) {
+		t.Fatalf("精确匹配的最近导出目录应通过校验: got=%q err=%v", gotExp, err)
+	}
+	if _, err := validateLocalDirInScope(exportSub, root, exportDir); err == nil {
+		t.Fatal("最近导出目录的子目录不应被放行")
 	}
 }
 
@@ -241,5 +274,16 @@ func TestExportBundleSanitizesZipEntryNames(t *testing.T) {
 	}
 	if !foundLinks {
 		t.Fatal("导出 zip 中缺少 links.txt")
+	}
+	// 验证 exportTo 已记录精确导出目录，允许 OpenFolder 打开该目录，同时拒绝数据目录外的其他目录
+	exportDir := filepath.Dir(zipPath)
+	if !isSameDir(app.getLastExportDir(), exportDir) {
+		t.Fatalf("exportTo 应记录最近导出目录 %q，实际 %q", exportDir, app.getLastExportDir())
+	}
+	if _, err := validateLocalDirInScope(exportDir, svc.Store.Root, app.getLastExportDir()); err != nil {
+		t.Fatalf("最近导出目录应通过 OpenFolder 范围校验: %v", err)
+	}
+	if _, err := validateLocalDirInScope(t.TempDir(), svc.Store.Root, app.getLastExportDir()); err == nil {
+		t.Fatal("无关外部目录应被 OpenFolder 范围校验拒绝")
 	}
 }

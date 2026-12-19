@@ -9,7 +9,7 @@
 **简体中文** | [English](README.en.md)
 
 **用 Windows 桌面端或命令行，一键把 systemd Linux VPS 部署为 VLESS-REALITY + Hysteria2（sing-box）节点并直接连接使用。**
-只需填写 **地址 / 名称 / SSH 密钥或密码 / 端口** 四个字段——无需域名、无需申请证书、无需手写 JSON；内置本地代理与 TUN、无代理全节点测速、独立凭据受控分享，并以 MIT 开源发布（附 GitHub Actions 干净构建、SBOM 与 GitHub Artifact Attestations / SLSA Build Level 2 构建溯源证明）。
+只需填写 **地址 / 名称 / SSH 密钥或密码 / 端口** 四个字段——无需域名、无需申请证书、无需手写 JSON；内置本地代理与 TUN、无代理全节点测速、独立凭据受控分享。本仓库源码采用 **MIT** 许可证开源，Windows 预编译发行包按上游许可内嵌未修改的 **GPL-3.0-or-later** `sing-box` 二进制与离线规则集（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [PROVENANCE.md](internal/core/assets/PROVENANCE.md)，附 GitHub Actions 干净构建、SBOM 与 GitHub Artifact Attestations / SLSA Build Level 2 构建溯源证明）。
 
 **[下载最新版（Windows x64 免安装）](https://github.com/Dr-logos/vpsladder/releases/latest)** ·
 [3 步导入朋友链接](#桌面版) ·
@@ -41,7 +41,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 - **Linux + systemd**：Debian 10+ / Ubuntu 18.04+ / CentOS 7+ / Rocky / Alma / Arch / openSUSE 等
 - **不支持**：Alpine、OpenWrt、Windows 服务器、以及没有 systemd 的容器（部分 LXC / OpenVZ）
 - **架构**：amd64、arm64（还支持 armv7 / armv6 / 386 / riscv64，sing-box 官方包均有对应 SHA-256）
-- **SSH**：root 密码或 SSH 私钥都可以；用普通用户时需要能写 /etc 并操作 systemd
+- **SSH**：仅支持 `root`（`uid=0`）登录，密码或 SSH 私钥均可（工具不走交互式 `sudo` 提权）
 - **依赖**：有 apt-get / dnf / yum / pacman / zypper 之一（或已装好 curl、openssl、tar、iproute2、procps）
 - **网络**：有公网 IPv4（域名也可以）；443 被占用会自动换端口（8443 / 2053 / …）
 
@@ -78,7 +78,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 - **高级选项**：协议开关、REALITY/Hysteria2 端口、伪装域名、SSH 用户、BBR、跳过指纹校验。
 - **已保存节点**：SSH 自建节点支持「分享管理 / 轮换主凭据 / 验证 / 二维码 / 导出 / 卸载」；也可在「新建节点」抽屉切换到「导入分享链接」纯本地导入朋友节点（不连接、不修改对方 VPS）。
 - **受控分享管理（v1.5.0）**：在自建节点菜单点「分享管理」，可为每位朋友创建**独立凭据与独立端口**（默认端口池 `20000–20099`，同分享 TCP/UDP 共端口，若使用云厂商安全组请放行该范围），支持查看累计上下行用量（`nftables` 优先、回退 `iptables/ip6tables`，Delta 持久化防重启归零）、设置流量配额与有效期、按需自动守护与防火墙即时暂停/封禁（不重启主节点）、随时删除吊销，主节点凭据不会被分享；如需作废旧版主凭据链接，可直接使用「轮换主凭据」（v1.6.0 起保留 REALITY 密钥对与 ShortID，全部受控分享均保持可用无需重发）。
-- **挂接已有节点（v1.6.0）**：在另一台电脑打开「新建节点 → 挂接已有节点」或命令行执行 `ladder attach -host <IP> -secret <root密码或私钥>`，只读读取远端已由 vpsladder 管理的配置并在本机建档，获得与部署机同等的使用与管理权限（不修改远端、不重启服务）；多设备修改主配置或轮换主凭据后，其他设备写操作会被自动拦截并引导一键「刷新挂接」；支持「断开挂接（仅删本地）」。注意：v1.6.0 起本地 `profile.json` 中的 REALITY 私钥与 Hysteria2 密码也纳入 Windows DPAPI 加密（向后兼容读取旧明文，**升级保存后请勿降级回 v1.5.x**）。
+- **挂接已有节点（v1.6.0）**：在另一台电脑打开「新建节点 → 挂接已有节点」或命令行执行 `ladder attach -host <IP> -secret ~/.ssh/id_ed25519`（或省略 `-secret` 经环境变量 `VPSLADDER_SECRET` 传入），只读读取远端已由 vpsladder 管理的配置并在本机建档，获得与部署机同等的使用与管理权限（不修改远端、不重启服务）；多设备修改主配置或轮换主凭据后，其他设备写操作会被自动拦截并引导一键「刷新挂接」；支持「断开挂接（仅删本地）」。注意：v1.6.0 起本地 `profile.json` 中的 REALITY 私钥与 Hysteria2 密码也纳入 Windows DPAPI 加密（向后兼容读取旧明文，**升级保存后请勿降级回 v1.5.x**）。
 - **独立共存与轻量化远端**：默认将配置、服务与内核隔离安装在 `/etc/vpsladder/config.json`、`vpsladder-sing-box.service` 与 `/usr/local/bin/vpsladder-sing-box`，自动避让已占端口，不触碰远端已有的 `sing-box` 服务与 APT 软件源；服务端采用零外网回源的静态 404 伪装、`ip_is_private` + `100.64.0.0/10` 私网/云元数据阻断、按内存动态注入 `GOMEMLIMIT` 与 `LimitNOFILE=65535`，零额外常驻守护进程。
 - **分享安全提示**：`vpsladder://` 本软件专用链接与 `vless://` / `hysteria2://` 通用链接均等同于对应分享凭据，请勿发到公开群。
 
@@ -87,10 +87,10 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 ## 命令行
 
 ```powershell
-.\ladder.exe                                     # 四步向导：地址 → 名称 → 密钥 → 端口
-.\ladder.exe setup -host 203.0.113.10 -name rn-1 -secret '你的root密码'
+.\ladder.exe                                                                      # 四步向导：地址 → 名称 → 密钥（隐藏输入）→ 端口
+.\ladder.exe setup -host 203.0.113.10 -name rn-1                                  # 省略 -secret 时交互输入密码（不回显、不进命令历史）
 .\ladder.exe setup -host 203.0.113.10 -name rn-1 -secret ~/.ssh/id_ed25519 -port 22
-.\ladder.exe setup -host 203.0.113.10 -name rn-1 -secret '密码' -dry-run    # 只生成，不连服务器
+.\ladder.exe setup -host 203.0.113.10 -name rn-1 -secret ~/.ssh/id_ed25519 -dry-run  # 只生成，不连服务器
 ```
 
 | 命令 | 作用 |
@@ -105,7 +105,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 | `ladder share <名称> [-only all\|app\|general] [-proto ...] [-json]` | 导出本软件专用链接（`vpsladder://`）与通用链接（链接含节点凭据，切勿发公开群） |
 | `ladder shares <节点> list\|new\|pause\|resume\|update\|rm\|usage` | 受控分享管理：独立凭据与端口（`20000–20099`）、配额/有效期、即时暂停与吊销 |
 | `ladder rotate <名称>` | 轮换主节点凭据（作废旧版主凭据分享链接，完整保留受控分享） |
-| `ladder attach -host <IP> -secret <密钥>` | **只读**挂接已有受管节点到本机，实现多设备同权管理（`-refresh <名称>` 同步远端变更） |
+| `ladder attach -host <IP> [-secret ~/.ssh/id_ed25519]` | **只读**挂接已有受管节点到本机，实现多设备同权管理（`-refresh <名称>` 同步远端变更；密码可通过 `VPSLADDER_SECRET` 传入） |
 | `ladder detach <名称>` | 断开挂接（仅删本机档案，绝不连接或修改远端 VPS） |
 | `ladder import [-name 名称] [-yes] <链接\|文件\|->` | 从分享链接纯本地导入节点（不连接、不修改远端 VPS） |
 | `ladder uninstall <名称> [-purge] [-local]` | 卸载远端服务与分享守护（独立布局仅删自身组件；旧版仅检测到 `original.*` 原件时自动还原，历史时间戳备份仅提示手工核对且 `--purge` 保守保留备份与原目录） |
@@ -127,7 +127,7 @@ $env:VPSLADDER_SECRET = '你的root密码'
 | `-name` | 同 host | 节点名，决定本地档案目录名和客户端显示名 |
 | `-secret` | — | 密码 / 私钥路径 / 私钥内容，自动识别 |
 | `-port` | 22 | SSH 端口 |
-| `-user` | root | SSH 用户（需要能写 `/etc` 和注册 systemd 服务） |
+| `-user` | root | SSH 用户（仅支持 `root` / `uid=0`） |
 | `-key-file` | — | 显式指定私钥文件 |
 | `-passphrase` | — | 加密私钥的口令 |
 | `-proto` | `reality,hy2` | 可用 `reality` / `hy2` / `all` |

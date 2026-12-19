@@ -74,11 +74,21 @@ emit progress 28 "准备 TLS 自签证书（Hysteria2 用）"
 CERT=/etc/vpsladder/cert/server.crt
 KEY=/etc/vpsladder/cert/server.key
 if [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
-  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  CERT_LOG="$TMP_BOOT_DIR/cert.log"
+  if ! openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -keyout "$KEY" -out "$CERT" -subj "/CN=__CN__" -days 3650 \
-    -addext "subjectAltName=__SAN__" >/dev/null 2>&1 || \
-  openssl req -x509 -nodes -newkey rsa:2048 -keyout "$KEY" -out "$CERT" \
-    -subj "/CN=__CN__" -days 3650 >/dev/null 2>&1
+    -addext "subjectAltName=__SAN__" >"$CERT_LOG" 2>&1; then
+    if ! openssl req -x509 -nodes -newkey rsa:2048 -keyout "$KEY" -out "$CERT" \
+      -subj "/CN=__CN__" -days 3650 >>"$CERT_LOG" 2>&1; then
+      tail -n 10 "$CERT_LOG" | while IFS= read -r l; do emit log 28 "$l"; done
+      emit error 28 "生成自签证书失败（openssl 执行出错）"
+      exit 12
+    fi
+  fi
+  if [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
+    emit error 28 "自签证书生成不完整（证书或私钥文件为空）"
+    exit 12
+  fi
   chmod 600 "$KEY"
   chmod 644 "$CERT"
   emit log 28 "已生成自签证书"

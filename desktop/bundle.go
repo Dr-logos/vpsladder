@@ -177,6 +177,7 @@ func (a *App) exportTo(dst string, profs []model.Profile) (string, error) {
 	if err == nil {
 		_, _ = readme.Write([]byte(exportReadme(profs)))
 	}
+	a.setLastExportDir(filepath.Dir(dst))
 	return dst, nil
 }
 

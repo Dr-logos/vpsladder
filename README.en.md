@@ -12,6 +12,8 @@
 
 Enter four fields (**host, name, SSH key or password, port**) and `vpsladder` provisions a hardened, isolated `sing-box` server over SSH, runs live handshake verification, and lets you connect immediately with its built-in local proxy, TUN mode, zero-proxy multi-node latency probe, and per-friend controlled sharing.
 
+> **Licensing note:** The `vpsladder` source code in this repository is licensed under the **MIT License** ([LICENSE](LICENSE)). Prebuilt Windows release archives embed the unmodified upstream **GPL-3.0-or-later** `sing-box` binary along with Wintun and rule-sets (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [PROVENANCE.md](internal/core/assets/PROVENANCE.md)).
+
 **[Download Latest Release (Windows x64 Portable)](https://github.com/Dr-logos/vpsladder/releases/latest)** ·
 [Quick Start](#quick-start) ·
 [Comparison](#comparison) ·
@@ -59,7 +61,7 @@ gh attestation verify .\vpsladder-*-windows-amd64.zip --repo Dr-logos/vpsladder
 ## Requirements
 
 - **Local machine**: Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
-- **Target VPS**: `systemd`-based Linux (Debian 10+, Ubuntu 18.04+, CentOS 7+, Rocky/AlmaLinux, Arch, openSUSE) on `amd64`, `arm64`, or other supported `sing-box` architectures, with SSH access (`root` or sudo-capable user).
+- **Target VPS**: `systemd`-based Linux (Debian 10+, Ubuntu 18.04+, CentOS 7+, Rocky/AlmaLinux, Arch, openSUSE) on `amd64`, `arm64`, or other supported `sing-box` architectures, with `root` (`uid=0`) SSH access (password or SSH key; interactive `sudo` elevation is not used).
 - **Not supported as VPS target**: Alpine Linux, OpenWrt, Windows servers, or containers without `systemd`.
 
 ## Quick Start

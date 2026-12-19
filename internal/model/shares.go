@@ -37,10 +37,11 @@ type ShareRecord struct {
 
 // ShareStore 是远端 /etc/vpsladder/shares.json 的根结构（0600 root）。
 type ShareStore struct {
-	Version int           `json:"v"`
-	Node    string        `json:"node"`
-	NextID  int           `json:"next_id"`
-	Shares  []ShareRecord `json:"shares"`
+	Version  int           `json:"v"`
+	Revision int64         `json:"revision,omitempty"` // 乐观锁递增版本号，用于多设备并发写冲突校验
+	Node     string        `json:"node"`
+	NextID   int           `json:"next_id"`
+	Shares   []ShareRecord `json:"shares"`
 }
 
 // ShareUsage 是远端 share-guard.sh 汇总的单条分享实时累计用量与阻断状态。

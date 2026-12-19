@@ -39,6 +39,8 @@ type App struct {
 	selfCheckMu     sync.Mutex
 	selfCheckCancel context.CancelFunc
 	selfCheckGen    uint64
+	exportDirMu     sync.RWMutex
+	lastExportDir   string
 	cfg             Config
 	quitting        atomic.Bool
 }
@@ -1087,9 +1089,26 @@ func (a *App) PickKeyFile() (string, error) {
 	return path, nil
 }
 
-// OpenFolder 在资源管理器里打开本地目录（拒绝非目录及 UNC 远程路径）。
+func (a *App) setLastExportDir(dir string) {
+	a.exportDirMu.Lock()
+	a.lastExportDir = strings.TrimSpace(dir)
+	a.exportDirMu.Unlock()
+}
+
+func (a *App) getLastExportDir() string {
+	a.exportDirMu.RLock()
+	dir := a.lastExportDir
+	a.exportDirMu.RUnlock()
+	return dir
+}
+
+// OpenFolder 在资源管理器里打开本地目录（仅允许本工具数据目录及其子目录，或最近一次导出配置的目标目录，拒绝 UNC 与目录逃逸）。
 func (a *App) OpenFolder(path string) error {
-	clean, err := validateLocalDir(path)
+	svc, err := a.ensure()
+	if err != nil {
+		return err
+	}
+	clean, err := validateLocalDirInScope(path, svc.Store.Root, a.getLastExportDir())
 	if err != nil {
 		return err
 	}
@@ -1115,7 +1134,7 @@ func windowsExplorerPath() string {
 	return `C:\Windows\explorer.exe`
 }
 
-func validateLocalDir(path string) (string, error) {
+func validateLocalDirInScope(path, allowedRoot string, extraExactDirs ...string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return "", fmt.Errorf("路径为空")
@@ -1134,7 +1153,63 @@ func validateLocalDir(path string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("目标不是目录：%s", clean)
 	}
-	return clean, nil
+	targetCanon, err := canonicalDir(clean)
+	if err != nil {
+		return "", fmt.Errorf("解析目录路径失败：%w", err)
+	}
+	if rootTrim := strings.TrimSpace(allowedRoot); rootTrim != "" {
+		if rootCanon, err := canonicalDir(rootTrim); err == nil && isSameOrSubDir(rootCanon, targetCanon) {
+			return targetCanon, nil
+		}
+	}
+	for _, extra := range extraExactDirs {
+		extraTrim := strings.TrimSpace(extra)
+		if extraTrim == "" {
+			continue
+		}
+		if extraCanon, err := canonicalDir(extraTrim); err == nil && isSameDir(extraCanon, targetCanon) {
+			return targetCanon, nil
+		}
+	}
+	return "", fmt.Errorf("仅允许打开本工具数据目录或最近导出目录：%s", clean)
+}
+
+func canonicalDir(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(realPath), nil
+}
+
+func normalizePathForCompare(p string) string {
+	clean := filepath.Clean(p)
+	if goruntime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func isSameDir(a, b string) bool {
+	return normalizePathForCompare(a) == normalizePathForCompare(b)
+}
+
+func isSameOrSubDir(base, target string) bool {
+	rel, err := filepath.Rel(normalizePathForCompare(base), normalizePathForCompare(target))
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
 
 // CopyText 写系统剪贴板。

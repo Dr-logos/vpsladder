@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"strings"
 	"syscall"
 	"unsafe"
 
@@ -30,7 +29,7 @@ func relaunchElevated(exe string, args []string, cwd string) error {
 		return err
 	}
 	argParts := filterRelaunchArgs(args, true)
-	argsPtr, err := syscall.UTF16PtrFromString(strings.Join(argParts, " "))
+	argsPtr, err := syscall.UTF16PtrFromString(composeElevatedArgs(argParts))
 	if err != nil {
 		return err
 	}
@@ -55,4 +54,9 @@ func relaunchElevated(exe string, args []string, cwd string) error {
 		return fmt.Errorf("以管理员身份重启失败（错误码 %d）", r1)
 	}
 	return nil
+}
+
+// composeElevatedArgs 使用 Windows 标准命令行转义规则拼接提权重启参数，避免空格与引号参数拆分风险。
+func composeElevatedArgs(args []string) string {
+	return windows.ComposeCommandLine(args)
 }

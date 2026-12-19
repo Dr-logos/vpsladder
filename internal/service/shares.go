@@ -229,17 +229,22 @@ func (s *Service) CreateShare(ctx context.Context, nodeName string, req CreateSh
 		fwPorts = append(fwPorts, fmt.Sprintf("%d/udp", port))
 	}
 
+	baseRev := st.Revision
+	prevNextID := st.NextID
 	prevShares := append([]model.ShareRecord(nil), st.Shares...)
 	st.Shares = append(st.Shares, rec)
 	st.NextID++
 
-	if err := apply.WriteRemoteShares(client, st); err != nil {
+	written, err := apply.WriteRemoteShares(client, st, baseRev)
+	if err != nil {
 		return nil, err
 	}
+	st = written
 	if err := apply.SyncServerConfig(client, prof.Plan, st.Shares); err != nil {
-		// 配置校验或重载失败时回滚 shares.json
+		// 配置校验或重载失败时回滚 shares.json（携带刚写入的 revision 防止覆盖其他设备并发修改）
 		st.Shares = prevShares
-		_ = apply.WriteRemoteShares(client, st)
+		st.NextID = prevNextID
+		_, _ = apply.WriteRemoteShares(client, st, written.Revision)
 		return nil, err
 	}
 	_ = apply.SyncShareFirewallPorts(client, fwPorts, nil)
@@ -292,6 +297,7 @@ func (s *Service) SetShareEnabled(ctx context.Context, nodeName, shareID string,
 		return nil, fmt.Errorf("找不到 ID 为 %q 的分享", shareID)
 	}
 
+	baseRev := st.Revision
 	wasEnabled := st.Shares[idx].Enabled
 	st.Shares[idx].Enabled = enabled
 	if enabled {
@@ -300,9 +306,11 @@ func (s *Service) SetShareEnabled(ctx context.Context, nodeName, shareID string,
 		st.Shares[idx].PausedReason = "manual"
 	}
 
-	if err := apply.WriteRemoteShares(client, st); err != nil {
+	written, err := apply.WriteRemoteShares(client, st, baseRev)
+	if err != nil {
 		return nil, err
 	}
+	st = written
 	// V7: 仅当恢复时远端 config.json 确实缺少该分享入站（例如暂停期间发生过重部署），才触发 SyncServerConfig 重载
 	if enabled && !wasEnabled {
 		hasInbound, _ := apply.RemoteConfigHasShareInbound(client, prof.Plan.EffectiveLayout(), shareID)
@@ -393,13 +401,16 @@ func (s *Service) UpdateShare(ctx context.Context, nodeName string, req UpdateSh
 		return nil, fmt.Errorf("找不到 ID 为 %q 的分享", req.ID)
 	}
 
+	baseRev := st.Revision
 	if err := ApplyShareUpdate(&st.Shares[idx], req); err != nil {
 		return nil, err
 	}
 
-	if err := apply.WriteRemoteShares(client, st); err != nil {
+	written, err := apply.WriteRemoteShares(client, st, baseRev)
+	if err != nil {
 		return nil, err
 	}
+	st = written
 	backend, timerActive, usage, err := apply.EnsureAndRunShareGuard(client, len(st.Shares) > 0, NeedsGuardTimer(st.Shares))
 	if err != nil {
 		return nil, err
@@ -438,16 +449,19 @@ func (s *Service) DeleteShare(ctx context.Context, nodeName, shareID string) (*m
 	if idx < 0 {
 		return nil, fmt.Errorf("找不到 ID 为 %q 的分享", shareID)
 	}
+	baseRev := st.Revision
 	removed := st.Shares[idx]
 	prevShares := append([]model.ShareRecord(nil), st.Shares...)
 	st.Shares = append(st.Shares[:idx], st.Shares[idx+1:]...)
 
-	if err := apply.WriteRemoteShares(client, st); err != nil {
+	written, err := apply.WriteRemoteShares(client, st, baseRev)
+	if err != nil {
 		return nil, err
 	}
+	st = written
 	if err := apply.SyncServerConfig(client, prof.Plan, st.Shares); err != nil {
 		st.Shares = prevShares
-		_ = apply.WriteRemoteShares(client, st)
+		_, _ = apply.WriteRemoteShares(client, st, written.Revision)
 		return nil, err
 	}
 

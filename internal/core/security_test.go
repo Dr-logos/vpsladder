@@ -3,9 +3,14 @@ package core
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -182,5 +187,100 @@ func TestCoreLogRotatesWhenExceedingLimit(t *testing.T) {
 	bak, err := os.ReadFile(logPath + ".1")
 	if err != nil || string(bak) != payload {
 		t.Fatalf("轮转旧档 core.log.1 内容不符: err=%v len=%d", err, len(bak))
+	}
+}
+
+// TestEmbeddedAssetsMatchProvenanceSHA256 验证 internal/core/assets 下的全部内嵌资产与 PROVENANCE.md 大小和 SHA-256 完全一致。
+func TestEmbeddedAssetsMatchProvenanceSHA256(t *testing.T) {
+	provBytes, err := os.ReadFile(filepath.Join("assets", "PROVENANCE.md"))
+	if err != nil {
+		t.Fatalf("读取 assets/PROVENANCE.md 失败: %v", err)
+	}
+	prov := string(provBytes)
+
+	tableRe := regexp.MustCompile("(?m)^\\|\\s*`([^`]+)`\\s*\\|[^|]+\\|[^|]+\\|\\s*([0-9,]+)\\s*\\|\\s*`([0-9A-Fa-f]{64})`\\s*\\|")
+	rows := tableRe.FindAllStringSubmatch(prov, -1)
+	if len(rows) < 4 {
+		t.Fatalf("PROVENANCE.md 资产表解析条数不足: got=%d", len(rows))
+	}
+
+	seen := map[string]bool{}
+	for _, r := range rows {
+		name := r[1]
+		wantSize, err := strconv.ParseInt(strings.ReplaceAll(r[2], ",", ""), 10, 64)
+		if err != nil {
+			t.Fatalf("解析大小失败 %q: %v", r[2], err)
+		}
+		wantHash := strings.ToUpper(r[3])
+		p := filepath.Join("assets", name)
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("缺少 PROVENANCE.md 声明的资产 %s: %v", p, err)
+		}
+		if fi.Size() != wantSize {
+			t.Fatalf("资产 %s 大小不一致: PROVENANCE=%d actual=%d", name, wantSize, fi.Size())
+		}
+		gotHash, err := fileSHA256(p)
+		if err != nil {
+			t.Fatalf("计算 %s SHA-256 失败: %v", p, err)
+		}
+		if !strings.EqualFold(gotHash, wantHash) {
+			t.Fatalf("资产 %s SHA-256 不一致: PROVENANCE=%s actual=%s", name, wantHash, strings.ToUpper(gotHash))
+		}
+		seen[name] = true
+	}
+
+	entries, err := os.ReadDir("assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == "PROVENANCE.md" {
+			continue
+		}
+		if !seen[e.Name()] {
+			t.Fatalf("assets 目录存在未登记于 PROVENANCE.md 的文件: %s", e.Name())
+		}
+	}
+
+	// 同时核对 sing-box-windows-amd64.zip 内 sing-box.exe 与 LICENSE 的 SHA-256
+	innerRe := regexp.MustCompile("(?m)-\\s*`([^`]+)`：([0-9,]+)\\s*字节，SHA-256\\s*`([0-9A-Fa-f]{64})`")
+	innerRows := innerRe.FindAllStringSubmatch(prov, -1)
+	if len(innerRows) < 2 {
+		t.Fatalf("PROVENANCE.md 内嵌 zip 明细解析条数不足: got=%d", len(innerRows))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(coreZip), int64(len(coreZip)))
+	if err != nil {
+		t.Fatalf("打开 coreZip 失败: %v", err)
+	}
+	byName := map[string]*zip.File{}
+	for _, f := range zr.File {
+		byName[f.Name] = f
+	}
+	for _, ir := range innerRows {
+		entryName := ir[1]
+		wantSize, _ := strconv.ParseInt(strings.ReplaceAll(ir[2], ",", ""), 10, 64)
+		wantHash := strings.ToUpper(ir[3])
+		zf, ok := byName[entryName]
+		if !ok {
+			t.Fatalf("coreZip 缺少 PROVENANCE.md 声明条目 %q", entryName)
+		}
+		if int64(zf.UncompressedSize64) != wantSize {
+			t.Fatalf("coreZip 条目 %s 大小不一致: PROVENANCE=%d actual=%d", entryName, wantSize, zf.UncompressedSize64)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, rc)
+		_ = rc.Close()
+		if copyErr != nil {
+			t.Fatal(copyErr)
+		}
+		gotHash := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+		if gotHash != wantHash {
+			t.Fatalf("coreZip 条目 %s SHA-256 不一致: PROVENANCE=%s actual=%s", entryName, wantHash, gotHash)
+		}
 	}
 }

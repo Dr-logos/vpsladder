@@ -195,9 +195,24 @@ fi
 
 # 3. 下发内核计数与即时阻断规则（不重置既有命名计数器）
 if [ "$BACKEND" = "nft" ]; then
-  nft add table inet vpsladder 2>/dev/null || true
-  nft add chain inet vpsladder input '{ type filter hook input priority filter - 5; policy accept; }' 2>/dev/null || true
-  nft add chain inet vpsladder output '{ type filter hook output priority filter - 5; policy accept; }' 2>/dev/null || true
+  if ! nft list table inet vpsladder >/dev/null 2>&1; then
+    if ! nft add table inet vpsladder; then
+      echo "share-guard: 创建 nftables 表 inet vpsladder 失败，已中止" >&2
+      exit 32
+    fi
+  fi
+  if ! nft list chain inet vpsladder input >/dev/null 2>&1; then
+    if ! nft add chain inet vpsladder input '{ type filter hook input priority -5; policy accept; }'; then
+      echo "share-guard: 创建 nftables input 链失败，已中止" >&2
+      exit 32
+    fi
+  fi
+  if ! nft list chain inet vpsladder output >/dev/null 2>&1; then
+    if ! nft add chain inet vpsladder output '{ type filter hook output priority -5; policy accept; }'; then
+      echo "share-guard: 创建 nftables output 链失败，已中止" >&2
+      exit 32
+    fi
+  fi
 
   # 幂等创建所需命名计数器（已存在则保留原计数）
   ACTIVE_KEYS="$TMP_DIR/active_keys.txt"
@@ -271,7 +286,10 @@ if [ "$BACKEND" = "nft" ]; then
     done <"$PLAN_FILE"
   } >"$NFT_BATCH"
 
-  nft -f "$NFT_BATCH" 2>/dev/null || true
+  if ! nft -f "$NFT_BATCH"; then
+    echo "share-guard: nftables 规则批量下发失败，已中止以避免在未生效状态覆盖 share-usage.tsv" >&2
+    exit 33
+  fi
 
   # 清理已删除分享遗留的无引用命名计数器
   nft list counters table inet vpsladder 2>/dev/null | awk '/counter cnt_/ {print $2}' | while IFS= read -r cname; do

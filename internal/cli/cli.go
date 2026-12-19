@@ -115,7 +115,7 @@ setup 参数:
   -name      节点名称
   -secret    root 密码 / 私钥文件路径 / 私钥内容（自动识别）
   -port      SSH 端口（默认 22）
-  -user      SSH 用户（默认 root）
+  -user      SSH 用户（仅支持 root，uid=0）
   -key-file  显式指定私钥文件
   -passphrase 私钥口令
   -proto     协议，reality / hy2 / all（默认 reality,hy2）
@@ -129,9 +129,9 @@ setup 参数:
   -yes       跳过本地同名节点与远端配置覆盖确认
 
 示例:
-  vpsladder setup -host 203.0.113.10 -name rn-1 -secret 'root密码'
+  vpsladder setup -host 203.0.113.10 -name rn-1                              # 交互输入密码（不回显、不进命令历史）
   vpsladder setup -host 203.0.113.10 -name rn-1 -secret ~/.ssh/id_ed25519 -port 22
-  vpsladder setup -host 203.0.113.10 -name rn-1 -secret '密码' -dry-run
+  vpsladder setup -host 203.0.113.10 -name rn-1 -secret ~/.ssh/id_ed25519 -dry-run
 `)
 }
 
@@ -144,7 +144,7 @@ func cmdSetup(args []string) int {
 		nameIn     = fs.String("name", "", "节点名称")
 		hostIn     = fs.String("host", "", "VPS 地址")
 		sshPort    = fs.Int("port", 22, "SSH 端口")
-		userIn     = fs.String("user", "root", "SSH 用户名")
+		userIn     = fs.String("user", "root", "SSH 用户名（仅支持 root）")
 		secretIn   = fs.String("secret", "", "root 密码或私钥")
 		keyFile    = fs.String("key-file", "", "私钥文件")
 		passphrase = fs.String("passphrase", "", "私钥口令")
@@ -420,7 +420,7 @@ func cmdInspect(args []string) int {
 	fs.SetOutput(os.Stderr)
 	hostIn := fs.String("host", "", "VPS 地址")
 	sshPort := fs.Int("port", 22, "SSH 端口")
-	userIn := fs.String("user", "root", "SSH 用户名")
+	userIn := fs.String("user", "root", "SSH 用户名（仅支持 root）")
 	secretIn := fs.String("secret", "", "root 密码或私钥（缺省读 VPSLADDER_SECRET）")
 	keyFile := fs.String("key-file", "", "私钥文件")
 	passphrase := fs.String("passphrase", "", "私钥口令")
@@ -431,7 +431,7 @@ func cmdInspect(args []string) int {
 		return 2
 	}
 	if *hostIn == "" {
-		errf("用法：vpsladder inspect -host <IP> [-port 22] [-secret 密码]")
+		errf("用法：vpsladder inspect -host <IP> [-port 22] [-secret ~/.ssh/id_ed25519]（或经 VPSLADDER_SECRET 传入密码）")
 		return 2
 	}
 	svc, err := service.New(*homeIn)

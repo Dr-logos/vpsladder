@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
@@ -19,11 +20,22 @@ import (
 var shareGuardScript string
 
 const (
-	RemoteSharesPath      = "/etc/vpsladder/shares.json"
-	RemoteShareLimitsPath = "/etc/vpsladder/share-limits.tsv"
-	RemoteShareUsagePath  = "/etc/vpsladder/share-usage.tsv"
-	RemoteShareGuardPath  = "/usr/local/libexec/vpsladder/share-guard.sh"
+	RemoteSharesPath         = "/etc/vpsladder/shares.json"
+	RemoteShareLimitsPath    = "/etc/vpsladder/share-limits.tsv"
+	RemoteShareUsagePath     = "/etc/vpsladder/share-usage.tsv"
+	RemoteShareGuardPath     = "/usr/local/libexec/vpsladder/share-guard.sh"
+	RemoteShareGuardLockPath = "/run/vpsladder-share-guard.lock"
 )
+
+// ShareConflictError 表示远端 shares.json 在本地读取后已被其他设备修改（乐观锁冲突）。
+type ShareConflictError struct {
+	RemoteRevision   int64
+	ExpectedRevision int64
+}
+
+func (e *ShareConflictError) Error() string {
+	return fmt.Sprintf("远端分享配置已被其他设备修改（远端版本 %d，本地基线 %d），已中止写入以避免覆盖，请刷新分享列表后重试", e.RemoteRevision, e.ExpectedRevision)
+}
 
 // FormatShareLimitsTSV 将分享列表渲染为远端 share-guard.sh 消费的纯文本制表符表。
 func FormatShareLimitsTSV(shares []model.ShareRecord) string {
@@ -122,30 +134,111 @@ func ReadRemoteShares(c *sshx.Client, nodeName string) (model.ShareStore, error)
 	return st, nil
 }
 
-// WriteRemoteShares 原子写入远端 /etc/vpsladder/shares.json 与 /etc/vpsladder/share-limits.tsv（0600 root）。
-func WriteRemoteShares(c *sshx.Client, st model.ShareStore) error {
+// WriteRemoteShares 以随机临时文件 + 远端 flock + revision 乐观锁校验原子写入
+// /etc/vpsladder/shares.json 与 /etc/vpsladder/share-limits.tsv（0600 root），返回递增后的 ShareStore。
+func WriteRemoteShares(c *sshx.Client, st model.ShareStore, expectedRevision int64) (model.ShareStore, error) {
 	if st.Version == 0 {
 		st.Version = 1
 	}
+	if expectedRevision < 0 {
+		expectedRevision = 0
+	}
+	st.Revision = expectedRevision + 1
 	body, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return err
+		return model.ShareStore{}, err
 	}
 	if _, err := c.Run("mkdir -p /etc/vpsladder && chmod 750 /etc/vpsladder", 15*time.Second, nil); err != nil {
-		return fmt.Errorf("准备 /etc/vpsladder 目录失败：%w", err)
+		return model.ShareStore{}, fmt.Errorf("准备 /etc/vpsladder 目录失败：%w", err)
 	}
-	if err := c.Upload(RemoteSharesPath+".tmp", append(body, '\n'), "0600"); err != nil {
-		return fmt.Errorf("上传 shares.json 失败：%w", err)
+	suffix, err := randomTmpSuffix()
+	if err != nil {
+		return model.ShareStore{}, fmt.Errorf("生成临时文件名失败：%w", err)
+	}
+	sharesTmp := RemoteSharesPath + ".tmp." + suffix
+	limitsTmp := RemoteShareLimitsPath + ".tmp." + suffix
+
+	if err := c.Upload(sharesTmp, append(body, '\n'), "0600"); err != nil {
+		return model.ShareStore{}, fmt.Errorf("上传 shares.json 失败：%w", err)
 	}
 	limits := FormatShareLimitsTSV(st.Shares)
-	if err := c.Upload(RemoteShareLimitsPath+".tmp", []byte(limits), "0600"); err != nil {
-		return fmt.Errorf("上传 share-limits.tsv 失败：%w", err)
+	if err := c.Upload(limitsTmp, []byte(limits), "0600"); err != nil {
+		_, _ = c.Run("rm -f "+sharesTmp, 10*time.Second, nil)
+		return model.ShareStore{}, fmt.Errorf("上传 share-limits.tsv 失败：%w", err)
 	}
-	cmd := "mv -f " + RemoteSharesPath + ".tmp " + RemoteSharesPath + " && mv -f " + RemoteShareLimitsPath + ".tmp " + RemoteShareLimitsPath
-	if _, err := c.Run(cmd, 15*time.Second, nil); err != nil {
-		return fmt.Errorf("原子替换分享状态文件失败：%w", err)
+	script := buildWriteRemoteSharesScript(RemoteSharesPath, RemoteShareLimitsPath, RemoteShareGuardLockPath, sharesTmp, limitsTmp, expectedRevision)
+	if out, err := c.RunScript(script, 25*time.Second, nil); err != nil {
+		return model.ShareStore{}, classifyShareWriteError(out, err, expectedRevision)
 	}
-	return nil
+	return st, nil
+}
+
+func randomTmpSuffix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func buildWriteRemoteSharesScript(sharesDst, limitsDst, lockPath, sharesTmp, limitsTmp string, expectedRevision int64) string {
+	return fmt.Sprintf(`#!/bin/sh
+set -u
+SHARES_DST='%s'
+LIMITS_DST='%s'
+LOCK_PATH='%s'
+SHARES_TMP='%s'
+LIMITS_TMP='%s'
+WANT_REV='%d'
+trap 'rm -f "$SHARES_TMP" "$LIMITS_TMP"' EXIT
+
+commit_shares() {
+  CUR_REV="0"
+  if [ -f "$SHARES_DST" ]; then
+    CUR_REV="$(awk '{ line = $0; sub(/"shares"[ \t]*:.*/, "", line); if (match(line, /"revision"[ \t]*:[ \t]*[0-9]+/)) { s = substr(line, RSTART, RLENGTH); sub(/.*"revision"[ \t]*:[ \t]*/, "", s); print s; exit } if ($0 ~ /"shares"[ \t]*:/) exit }' "$SHARES_DST" 2>/dev/null)"
+    [ -n "$CUR_REV" ] || CUR_REV="0"
+  fi
+  if [ "$CUR_REV" != "$WANT_REV" ]; then
+    printf '__SHARE_CONFLICT__:%%s:%%s\n' "$CUR_REV" "$WANT_REV" >&2
+    return 41
+  fi
+  mv -f "$SHARES_TMP" "$SHARES_DST" && mv -f "$LIMITS_TMP" "$LIMITS_DST"
+}
+
+mkdir -p "$(dirname "$LOCK_PATH")"
+rc=0
+if command -v flock >/dev/null 2>&1; then
+  (
+    flock -w 15 9 || { echo "share-write: 获取远端写入锁超时" >&2; exit 42; }
+    commit_shares
+  ) 9>"$LOCK_PATH" || rc=$?
+else
+  commit_shares || rc=$?
+fi
+exit "$rc"
+`, shellSingleQuoteEscape(sharesDst), shellSingleQuoteEscape(limitsDst), shellSingleQuoteEscape(lockPath), shellSingleQuoteEscape(sharesTmp), shellSingleQuoteEscape(limitsTmp), expectedRevision)
+}
+
+func shellSingleQuoteEscape(s string) string {
+	return strings.ReplaceAll(s, "'", `'\''`)
+}
+
+func classifyShareWriteError(out string, err error, expectedRevision int64) error {
+	combined := out + "\n" + err.Error()
+	if idx := strings.Index(combined, "__SHARE_CONFLICT__:"); idx >= 0 {
+		rest := combined[idx+len("__SHARE_CONFLICT__:"):]
+		if nl := strings.IndexAny(rest, "\r\n "); nl >= 0 {
+			rest = rest[:nl]
+		}
+		parts := strings.Split(rest, ":")
+		if len(parts) >= 2 {
+			curRev, _ := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+			wantRev, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			return &ShareConflictError{RemoteRevision: curRev, ExpectedRevision: wantRev}
+		}
+		return &ShareConflictError{ExpectedRevision: expectedRevision}
+	}
+	return fmt.Errorf("原子替换分享状态文件失败：%w", err)
 }
 
 // EnsureAndRunShareGuard 部署/更新远端 share-guard.sh、开机前一次性恢复服务（V1）与按需 systemd timer，
@@ -242,7 +335,7 @@ else
     systemctl disable --now vpsladder-share-guard.timer >/dev/null 2>&1 || true
   fi
 fi
-/usr/local/libexec/vpsladder/share-guard.sh
+/usr/local/libexec/vpsladder/share-guard.sh || exit $?
 printf 'TIMER_ACTIVE=%s\n' "$(systemctl is-active vpsladder-share-guard.timer 2>/dev/null || echo inactive)"
 printf '__USAGE_BEGIN__\n'
 if [ -f ` + RemoteShareUsagePath + ` ]; then cat ` + RemoteShareUsagePath + `; fi
@@ -250,10 +343,12 @@ printf '__USAGE_END__\n'
 `
 	out, err := c.RunScript(script, 45*time.Second, nil)
 	if err != nil {
-		// 极简环境若无 base64，则回退走普通上传后再执行
-		if _, mErr := c.Run("mkdir -p /usr/local/libexec/vpsladder", 15*time.Second, nil); mErr == nil {
-			if uErr := c.Upload(RemoteShareGuardPath, []byte(shareGuardScript), "0700"); uErr == nil {
-				out, err = c.RunScript(script, 45*time.Second, nil)
+		// 极简环境若无 base64（退出码 19），才回退走普通上传后再执行；规则下发失败（如 31/32/33）直接向上报错
+		if strings.Contains(err.Error(), "退出码 19") {
+			if _, mErr := c.Run("mkdir -p /usr/local/libexec/vpsladder", 15*time.Second, nil); mErr == nil {
+				if uErr := c.Upload(RemoteShareGuardPath, []byte(shareGuardScript), "0700"); uErr == nil {
+					out, err = c.RunScript(script, 45*time.Second, nil)
+				}
 			}
 		}
 		if err != nil {

@@ -231,8 +231,8 @@
             </div>
             <div class="grid2">
               <label class="field">
-                <span>SSH 用户</span>
-                <input id="user" type="text" value="root" autocomplete="off" spellcheck="false" />
+                <span>SSH 用户（仅支持 root）</span>
+                <input id="user" type="text" value="root" title="仅支持 root（uid=0），工具不执行 sudo 提权" autocomplete="off" spellcheck="false" />
               </label>
               <label class="field">
                 <span>REALITY 端口</span>
@@ -280,8 +280,8 @@
             <input id="atPort" type="number" value="22" min="1" max="65535" />
           </label>
           <label class="field">
-            <span>SSH 用户</span>
-            <input id="atUser" type="text" value="root" autocomplete="off" spellcheck="false" />
+            <span>SSH 用户（仅支持 root）</span>
+            <input id="atUser" type="text" value="root" title="仅支持 root（uid=0），工具不执行 sudo 提权" autocomplete="off" spellcheck="false" />
           </label>
         </div>
 

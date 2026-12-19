@@ -467,3 +467,186 @@ func TestV169RemoteScriptsSecurityAndBackupPruning(t *testing.T) {
 		t.Fatalf("SEC-07 8 份时间戳备份裁剪后应仅剩 5 份，实际 %d 份", tsCount)
 	}
 }
+
+func findTestShell(t *testing.T) string {
+	t.Helper()
+	if shPath, err := exec.LookPath("sh"); err == nil {
+		return shPath
+	}
+	for _, cand := range []string{`C:\Program Files\Git\bin\sh.exe`, "/bin/sh"} {
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	t.Skip("本机未找到 sh，跳过真实脚本行为验证")
+	return ""
+}
+
+func TestReviewItem1ShareGuardNftPriorityAndStrictErrors(t *testing.T) {
+	if strings.Contains(shareGuardScript, "priority filter - 5") {
+		t.Fatal("share_guard.sh 不应使用旧版 nft 不兼容的 priority filter - 5")
+	}
+	if !strings.Contains(shareGuardScript, "priority -5;") {
+		t.Fatal("share_guard.sh 应使用纯数字 priority -5 以兼容旧版 nftables")
+	}
+	for _, bad := range []string{
+		"nft add table inet vpsladder 2>/dev/null || true",
+		"nft add chain inet vpsladder input",
+		`nft -f "$NFT_BATCH" 2>/dev/null || true`,
+	} {
+		if strings.Contains(shareGuardScript, bad) && strings.Contains(bad, "|| true") {
+			t.Fatalf("share_guard.sh 不应静默吞错: %s", bad)
+		}
+	}
+	for _, line := range strings.Split(shareGuardScript, "\n") {
+		if (strings.Contains(line, "nft add chain") || strings.Contains(line, `nft -f "$NFT_BATCH"`)) && strings.Contains(line, "|| true") {
+			t.Fatalf("share_guard.sh 规则下发行不应含 || true: %s", strings.TrimSpace(line))
+		}
+	}
+	nftIdx := strings.Index(shareGuardScript, `if ! nft -f "$NFT_BATCH"; then`)
+	mvIdx := strings.Index(shareGuardScript, `mv -f "$NEW_USAGE" "$USAGE"`)
+	if nftIdx < 0 || mvIdx < 0 || nftIdx >= mvIdx {
+		t.Fatalf("share_guard.sh 必须在覆盖 share-usage.tsv 前校验 nft -f 退出码 (nftIdx=%d mvIdx=%d)", nftIdx, mvIdx)
+	}
+
+	sharesSrc, err := os.ReadFile("shares.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sharesSrc), "/usr/local/libexec/vpsladder/share-guard.sh || exit $?") {
+		t.Fatal("EnsureAndRunShareGuard 必须透传 share-guard.sh 非零退出码")
+	}
+}
+
+func TestReviewItem2WriteRemoteSharesCASAndRandomTmp(t *testing.T) {
+	s1, err := randomTmpSuffix()
+	if err != nil || len(s1) != 16 {
+		t.Fatalf("randomTmpSuffix 异常: %q err=%v", s1, err)
+	}
+	s2, err := randomTmpSuffix()
+	if err != nil || s2 == s1 {
+		t.Fatalf("randomTmpSuffix 应产生不同随机后缀: s1=%q s2=%q err=%v", s1, s2, err)
+	}
+
+	// 验证冲突错误归类
+	cerr := classifyShareWriteError("__SHARE_CONFLICT__:5:3\n", os.ErrInvalid, 3)
+	sc, ok := cerr.(*ShareConflictError)
+	if !ok || sc.RemoteRevision != 5 || sc.ExpectedRevision != 3 {
+		t.Fatalf("应解析为 ShareConflictError(5,3)，实际 %T %v", cerr, cerr)
+	}
+
+	shPath := findTestShell(t)
+	dir := t.TempDir()
+	toShellPath := func(p string) string {
+		return filepath.ToSlash(p)
+	}
+	sharesDst := filepath.Join(dir, "shares.json")
+	limitsDst := filepath.Join(dir, "share-limits.tsv")
+	lockPath := filepath.Join(dir, "guard.lock")
+
+	runCommit := func(body, limits string, expectedRev int64) (string, error, string, string) {
+		suf, _ := randomTmpSuffix()
+		sTmp := filepath.Join(dir, "shares.json.tmp."+suf)
+		lTmp := filepath.Join(dir, "share-limits.tsv.tmp."+suf)
+		if err := os.WriteFile(sTmp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lTmp, []byte(limits), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := buildWriteRemoteSharesScript(toShellPath(sharesDst), toShellPath(limitsDst), toShellPath(lockPath), toShellPath(sTmp), toShellPath(lTmp), expectedRev)
+		cmd := exec.Command(shPath, "-s")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		return string(out), err, sTmp, lTmp
+	}
+
+	// 1) 首次写入：文件不存在时 expectedRev=0 成功落盘 revision=1
+	if out, err, _, _ := runCommit("{\n  \"v\": 1,\n  \"revision\": 1,\n  \"shares\": []\n}\n", "lim1\n", 0); err != nil {
+		t.Fatalf("首次写入(rev 0->1) 应成功: %v\n%s", err, out)
+	}
+	// 2) 正常更新：expectedRev=1 成功落盘 revision=2
+	if out, err, _, _ := runCommit("{\n  \"v\": 1,\n  \"revision\": 2,\n  \"shares\": []\n}\n", "lim2\n", 1); err != nil {
+		t.Fatalf("正常更新(rev 1->2) 应成功: %v\n%s", err, out)
+	}
+	// 3) 过期并发写入：expectedRev=1 遇到远端 rev=2 必须报冲突、保留原文件、且清理随机临时文件
+	out, err, staleSTmp, staleLTmp := runCommit("{\n  \"v\": 1,\n  \"revision\": 2,\n  \"shares\": [{\"id\":\"stale\"}]\n}\n", "stale\n", 1)
+	if err == nil {
+		t.Fatalf("过期并发写入必须失败，实际成功: %s", out)
+	}
+	classified := classifyShareWriteError(out, err, 1)
+	sc2, ok := classified.(*ShareConflictError)
+	if !ok || sc2.RemoteRevision != 2 || sc2.ExpectedRevision != 1 {
+		t.Fatalf("冲突错误解析不匹配: got=%T (%v) out=%q", classified, classified, out)
+	}
+	if _, statErr := os.Stat(staleSTmp); !os.IsNotExist(statErr) {
+		t.Fatal("冲突中止后应自动删除随机 shares 临时文件")
+	}
+	if _, statErr := os.Stat(staleLTmp); !os.IsNotExist(statErr) {
+		t.Fatal("冲突中止后应自动删除随机 limits 临时文件")
+	}
+	gotLim, _ := os.ReadFile(limitsDst)
+	if string(gotLim) != "lim2\n" {
+		t.Fatalf("冲突中止后原 share-limits.tsv 不应被覆盖，实际 %q", string(gotLim))
+	}
+
+	// 4) 兼容旧版无 revision 字段的 shares.json（且 shares 内含误导文本不应干扰版本号提取）
+	legacyJSON := "{\n  \"v\": 1,\n  \"node\": \"demo\",\n  \"shares\": [{\"note\": \"\\\"revision\\\": 99\"}]\n}\n"
+	if err := os.WriteFile(sharesDst, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err, _, _ := runCommit("{\n  \"v\": 1,\n  \"revision\": 1,\n  \"shares\": []\n}\n", "lim3\n", 0); err != nil {
+		t.Fatalf("旧版无 revision 文件以 expectedRev=0 升级写入应成功: %v\n%s", err, out)
+	}
+}
+
+func TestReviewItem5BootstrapCertValidation(t *testing.T) {
+	if !strings.Contains(bootstrapScript, `[ ! -s "$CERT" ] || [ ! -s "$KEY" ]`) {
+		t.Fatal("bootstrap.sh 缺少自签证书非空校验")
+	}
+	if !strings.Contains(bootstrapScript, "exit 12") {
+		t.Fatal("bootstrap.sh 证书生成失败应以非零退出码 12 中止")
+	}
+
+	shPath := findTestShell(t)
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 伪造一个总是失败的 openssl，验证 bootstrap 证书段绝不静默继续
+	fakeOpenSSL := filepath.Join(fakeBin, "openssl")
+	if err := os.WriteFile(fakeOpenSSL, []byte("#!/bin/sh\necho 'simulated openssl error' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	startMarker := `if [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then`
+	si := strings.Index(bootstrapScript, startMarker)
+	endMarker := "  emit log 28 \"复用已有自签证书\"\nfi"
+	ei := strings.Index(bootstrapScript, endMarker)
+	if si < 0 || ei < 0 || ei <= si {
+		t.Fatal("未找到 bootstrap.sh 证书生成代码块")
+	}
+	certBlock := bootstrapScript[si : ei+len(endMarker)]
+	certBlock = strings.ReplaceAll(certBlock, "__CN__", "203.0.113.10")
+	certBlock = strings.ReplaceAll(certBlock, "__SAN__", "IP:203.0.113.10")
+
+	harness := strings.Join([]string{
+		"set -u",
+		`emit() { printf '__LADDER__|%s|%s|%s\n' "$1" "$2" "$3"; }`,
+		`PATH="` + filepath.ToSlash(fakeBin) + `:$PATH"`,
+		`TMP_BOOT_DIR="` + filepath.ToSlash(dir) + `"`,
+		`CERT="` + filepath.ToSlash(filepath.Join(dir, "server.crt")) + `"`,
+		`KEY="` + filepath.ToSlash(filepath.Join(dir, "server.key")) + `"`,
+		certBlock,
+	}, "\n")
+	cmd := exec.Command(shPath, "-s")
+	cmd.Stdin = strings.NewReader(harness)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("openssl 失败时 bootstrap 证书块不应返回成功，输出:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "__LADDER__|error|28|") {
+		t.Fatalf("openssl 失败时应 emit error 28，实际输出:\n%s", string(out))
+	}
+}
