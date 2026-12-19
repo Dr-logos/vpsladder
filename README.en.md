@@ -111,7 +111,7 @@ $env:VPSLADDER_SECRET = 'your-ssh-password-or-key'
 ## FAQ
 
 - **Do I need a domain name or TLS certificate?**
-  No. VLESS-REALITY selects a verified live TLS 1.3 target from the VPS; Hysteria2 uses a self-signed certificate paired with strict SPKI/DER certificate pinning.
+  No. VLESS-REALITY selects a verified live TLS 1.3 target from the VPS; Hysteria2 uses a self-signed certificate paired with strict SPKI/DER certificate pinning. Starting from `v1.6.14`, `vpsladder://` share links containing Hysteria2 strictly require an SPKI `pin` (legacy unpinned links are rejected on import—run **Verify** once on the source node and re-export).
 - **Will it overwrite an existing `sing-box`, `nginx`, or `xray` installation?**
   No. It installs into isolated paths (`/etc/vpsladder`, `vpsladder-sing-box.service`, `/usr/local/bin/vpsladder-sing-box`) and automatically falls back from occupied ports such as `443`.
 - **Why does Windows SmartScreen warn about an unknown publisher?**

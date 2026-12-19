@@ -350,7 +350,7 @@ REALITY 的链接参数较多（uuid / pbk / sid / sni / fp），二维码密度
 ## 已知限制
 
 - 只支持 **systemd** 的 Linux（Debian/Ubuntu/CentOS/Rocky/Alma/Arch/openSUSE），不支持 Alpine/OpenWrt/容器内无 init。
-- Hysteria2 采用自签证书 + **SPKI SHA-256 / DER SHA-256 证书固定（Certificate Pinning）**，新部署与受控分享默认关闭 `insecure` / `skip-cert-verify`；仅 v1.3.0 前部署且尚未点击「验证」的旧档案暂走兼容模式（点一次「验证」即自动升级为严格固定）。如需浏览器直接信任的公共 CA 证书则需自有域名。
+- Hysteria2 采用自签证书 + **SPKI SHA-256 / DER SHA-256 证书固定（Certificate Pinning）**，新部署与受控分享默认关闭 `insecure` / `skip-cert-verify`；仅 v1.3.0 前部署且尚未点击「验证」的旧档案暂走兼容模式（点一次「验证」即自动升级为严格固定）。自 `v1.6.14` 起，含 Hysteria2 的 `vpsladder://` 专用分享链接强制要求携带 SPKI `pin`，不含 `pin` 的极旧链接将被拒绝导入，请先在源节点点击一次「验证」刷新指纹后重新导出。如需浏览器直接信任的公共 CA 证书则需自有域名。
 - 没有订阅服务器：产物是本机文件 + 分享链接（或通过「受控分享管理」向朋友下发独立凭据链接）。
 - 桌面版暂不支持取消进行中的部署（连接阶段有 20s 超时兜底）。
 
